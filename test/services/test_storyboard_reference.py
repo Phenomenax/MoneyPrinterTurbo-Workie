@@ -1027,3 +1027,158 @@ def test_vad_prewarm_matrix_single_init_failure_timeout_and_pause(tmp_path, monk
         blocker.set()
         slow_thread.join(timeout=2.0)
         reset_state()
+
+
+def test_vad_prewarm_waits_for_wan3_submit_confirmation_and_skips_on_submit_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(utils, "storage_dir", lambda sub_dir="", create=False: str((tmp_path / sub_dir).resolve()))
+    (tmp_path / "tasks").mkdir(parents=True, exist_ok=True)
+    cache_dir = tmp_path / "cache_videos"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(material, "_persist_material_sources", lambda *args: None)
+    monkeypatch.setattr(material, "_save_wan3_task_id", lambda *args: None)
+    monkeypatch.setattr(ref.ReferenceSession, "build_for_shot", lambda self, *a, **k: None)
+
+    clip1 = _make_clip(cache_dir / "wan-1.mp4", 4.0, color="red", frequency=440)
+    clip2 = _make_clip(cache_dir / "wan-2.mp4", 4.0, color="blue", frequency=520)
+    clips = [clip1, clip2]
+    run_cfg = _run_config("wan3", generate_audio=True, concurrency=3)
+    plans = [
+        SimpleNamespace(index=1, prompt="Shot 1", request_seconds=4, required_source_seconds=4.0, target_playback_seconds=4.0),
+        SimpleNamespace(index=2, prompt="Shot 2", request_seconds=4, required_source_seconds=4.0, target_playback_seconds=4.0),
+    ]
+
+    events = []
+    monkeypatch.setattr(
+        ref,
+        "prewarm_vad_async",
+        lambda *, stop_event=None: events.append("prewarm"),
+    )
+
+    shot_counter = 0
+
+    def fake_wan3(search_term, minimum_duration, video_aspect, **kwargs):
+        nonlocal shot_counter
+        shot_counter += 1
+        idx = shot_counter
+        events.append(f"enter:{idx}")
+        assert "prewarm" not in events if idx == 1 else True
+        kwargs["on_task_created"](f"wan-remote-{idx}")
+        events.append(f"after_created:{idx}")
+        return [
+            SimpleNamespace(
+                provider="wan3",
+                url=f"https://media.invalid/wan-{idx}.mp4",
+                duration=4.0,
+                source_info={"provider": "wan3", "asset_id": f"wan-remote-{idx}"},
+            )
+        ]
+
+    monkeypatch.setattr(wan3, "generate_videos", fake_wan3)
+    monkeypatch.setattr(
+        material,
+        "_save_generated_video_with_retry",
+        lambda url, *_a, **_k: str(clips[0] if "wan-1" in url else clips[1]),
+    )
+    monkeypatch.setattr(material, "_measure_generated_video", lambda *_a, **_k: (4.0, 320, 320))
+
+    paths = material._download_storyboard_wan3(
+        task_id="wan3-prewarm-order",
+        shot_plan=plans,
+        video_aspect=VideoAspect.portrait,
+        material_directory=str(cache_dir),
+        video_run_config=run_cfg,
+    )
+    assert len(paths) == 2
+    assert events == [
+        "enter:1",
+        "prewarm",
+        "after_created:1",
+        "enter:2",
+        "after_created:2",
+    ]
+
+    # When shot 1 fails during submission before returning a task ID, prewarm never starts.
+    events.clear()
+
+    def failing_wan3(*_a, **_k):
+        events.append("enter:fail")
+        raise wan3.Wan3UnconfirmedTaskError("connection aborted")
+
+    monkeypatch.setattr(wan3, "generate_videos", failing_wan3)
+    with pytest.raises(wan3.Wan3UnconfirmedTaskError):
+        material._download_storyboard_wan3(
+            task_id="wan3-prewarm-fail",
+            shot_plan=plans,
+            video_aspect=VideoAspect.portrait,
+            material_directory=str(cache_dir),
+            video_run_config=run_cfg,
+        )
+    assert events == ["enter:fail"]
+
+
+def test_vad_prewarm_waits_for_seedance_submit_confirmation(tmp_path, monkeypatch):
+    monkeypatch.setattr(utils, "storage_dir", lambda sub_dir="", create=False: str((tmp_path / sub_dir).resolve()))
+    (tmp_path / "tasks").mkdir(parents=True, exist_ok=True)
+    cache_dir = tmp_path / "cache_videos"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(material, "_persist_material_sources", lambda *args: None)
+    monkeypatch.setattr(ref.ReferenceSession, "build_for_shot", lambda self, *a, **k: None)
+
+    clip1 = _make_clip(cache_dir / "sd-1.mp4", 4.0, color="red", frequency=440)
+    clip2 = _make_clip(cache_dir / "sd-2.mp4", 4.0, color="green", frequency=520)
+    clips = [clip1, clip2]
+    run_cfg = _run_config("volcengine_seedance", family="seedance-2.0", generate_audio=True, concurrency=3)
+    plans = [
+        SimpleNamespace(index=1, prompt="Shot 1", request_seconds=4, required_source_seconds=4.0, target_playback_seconds=4.0),
+        SimpleNamespace(index=2, prompt="Shot 2", request_seconds=4, required_source_seconds=4.0, target_playback_seconds=4.0),
+    ]
+
+    events = []
+    monkeypatch.setattr(
+        ref,
+        "prewarm_vad_async",
+        lambda *, stop_event=None: events.append("prewarm"),
+    )
+
+    shot_counter = 0
+
+    def fake_seedance(prompt, seconds, aspect, **kwargs):
+        nonlocal shot_counter
+        shot_counter += 1
+        idx = shot_counter
+        events.append(f"enter:{idx}")
+        kwargs["on_task_created"](f"cgt-remote-{idx}")
+        events.append(f"after_created:{idx}")
+        return seedance._material(
+            {"content": {"video_url": f"https://media.invalid/sd-{idx}.mp4"}},
+            f"cgt-remote-{idx}",
+            "volcengine_seedance",
+            prompt,
+            seconds,
+            {"id": f"cgt-remote-{idx}"},
+        )
+
+    monkeypatch.setattr(seedance, "generate_coordinated_clip", fake_seedance)
+    monkeypatch.setattr(
+        material,
+        "_save_generated_video_with_retry",
+        lambda url, *_a, **_k: str(clips[0] if "sd-1" in url else clips[1]),
+    )
+    monkeypatch.setattr(material, "_measure_generated_video", lambda *_a, **_k: (4.0, 320, 320))
+
+    paths = material._download_storyboard_seedance(
+        task_id="seedance-prewarm-order",
+        shot_plan=plans,
+        video_aspect=VideoAspect.portrait,
+        material_directory=str(cache_dir),
+        video_run_config=run_cfg,
+    )
+    assert len(paths) == 2
+    assert events == [
+        "enter:1",
+        "prewarm",
+        "after_created:1",
+        "enter:2",
+        "after_created:2",
+    ]
+

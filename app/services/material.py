@@ -3222,7 +3222,7 @@ def _schedule_wan3(*, task_id, requests, video_aspect, material_directory,
         ref_session.wan3_oss_cache[cache_key] = oss_url
         return oss_url
 
-    def generate(prompt, seconds, _plan, stop, refs=None, ref_session=None):
+    def generate(prompt, seconds, _plan, stop, refs=None, ref_session=None, on_submitted=None):
         from app.services.checkpoint_materials import begin, submitted
         from app.services import storyboard_checkpoint
         from app.services import storyboard_reference
@@ -3233,6 +3233,8 @@ def _schedule_wan3(*, task_id, requests, video_aspect, material_directory,
         def created(remote_id):
             submitted(_plan, remote_id)
             record_task(remote_id)
+            if on_submitted is not None:
+                on_submitted()
 
         effective_prompt = prompt
         media = []
@@ -3313,6 +3315,10 @@ def _schedule_generated_clips(*, task_id, requests, generate, provider_error, pr
         serial_references
         and storyboard_reference.should_use_serial_references(checkpoint_config, len(requests))
     )
+    should_prewarm_vad = bool(
+        use_serial
+        and storyboard_reference.should_prewarm_vad(checkpoint_config, len(requests))
+    )
     ref_session = None
     if use_serial:
         ref_root = (
@@ -3355,7 +3361,30 @@ def _schedule_generated_clips(*, task_id, requests, generate, provider_error, pr
                         run_config=checkpoint_config,
                         current_plan=plan,
                     )
-                    items = list(generate(prompt, seconds, plan, stop, refs, ref_session))
+                    # Trigger VAD prewarm only after a remote task ID is confirmed.
+                    # Importing onnxruntime on Windows can hold the Python GIL for
+                    # tens of seconds; running it concurrently with a paid POST
+                    # stalls the socket and causes WinError 10053 aborts.
+                    after_submit = None
+                    if should_prewarm_vad and any(
+                        later not in cached for later in range(index + 1, len(requests))
+                    ):
+                        def after_submit():
+                            try:
+                                storyboard_reference.prewarm_vad_async(stop_event=stop)
+                            except Exception as exc:
+                                logger.warning(f"VAD prewarm could not be started: {type(exc).__name__}")
+                    items = list(
+                        generate(
+                            prompt,
+                            seconds,
+                            plan,
+                            stop,
+                            refs,
+                            ref_session,
+                            on_submitted=after_submit,
+                        )
+                    )
                 else:
                     items = list(generate(prompt, seconds, plan, stop))
             if not items:
@@ -3404,12 +3433,6 @@ def _schedule_generated_clips(*, task_id, requests, generate, provider_error, pr
                 pending[executor.submit(copy_context().run, logging_utils.bind_log_scope(run), index)] = index
 
         fill_window()
-        if (
-            use_serial
-            and len(cached) < len(requests)
-            and storyboard_reference.should_prewarm_vad(checkpoint_config, len(requests))
-        ):
-            storyboard_reference.prewarm_vad_async(stop_event=stop)
         while pending:
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
             for future in done:
@@ -3556,7 +3579,7 @@ def _download_storyboard_seedance(
     endpoint = volcengine_seedance.endpoint_from_run_config(run_config)
     identity = run_config.credential_fingerprint()
 
-    def generate(prompt, seconds, plan, stop, refs=None, _ref_session=None):
+    def generate(prompt, seconds, plan, stop, refs=None, _ref_session=None, on_submitted=None):
         from app.services.checkpoint_materials import begin, submitted
         from app.services import storyboard_checkpoint
         from app.services import storyboard_reference
@@ -3578,6 +3601,8 @@ def _download_storyboard_seedance(
                     on_task_created(remote_id)
                 except Exception as exc:
                     logger.warning(f"could not update Seedance task state: {type(exc).__name__}")
+            if on_submitted is not None:
+                on_submitted()
 
         effective_prompt = prompt
         ref_images = ()

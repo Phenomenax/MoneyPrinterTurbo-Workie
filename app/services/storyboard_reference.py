@@ -273,7 +273,12 @@ def should_prewarm_vad(run_config, total_shots: int) -> bool:
 
 
 def prewarm_vad_async(*, stop_event: threading.Event | None = None) -> threading.Thread | None:
-    """Warm Silero VAD once per process in a daemon thread; never blocks submission."""
+    """Warm Silero VAD once per process in a daemon thread.
+
+    Callers should trigger this only after a paid submission returns its remote
+    task ID (during cloud polling), because importing ``onnxruntime`` on Windows
+    can hold the Python GIL while loading native DLLs.
+    """
     global _vad_warmup_thread
 
     if _is_prewarm_stopped(stop_event):
