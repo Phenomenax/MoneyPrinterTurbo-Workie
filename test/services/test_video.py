@@ -84,12 +84,14 @@ class TestVideoService(unittest.TestCase):
         self.test_img_path = os.path.join(resources_dir, "1.png")
         vd._runtime_disabled_video_codecs.clear()
         vd._ffmpeg_encoder_exists.cache_clear()
+        vd._ffmpeg_encoder_usable.cache_clear()
 
     def tearDown(self):
         config.app.clear()
         config.app.update(self.original_app_config)
         vd._runtime_disabled_video_codecs.clear()
         vd._ffmpeg_encoder_exists.cache_clear()
+        vd._ffmpeg_encoder_usable.cache_clear()
 
     def test_clip_processing_concurrency_defaults_to_serial(self):
         """未配置或配置无效时保持串行，显式设置仍可在安全范围内生效。"""
@@ -729,14 +731,52 @@ class TestVideoService(unittest.TestCase):
         with patch.object(vd, "_ffmpeg_encoder_exists", return_value=False):
             self.assertEqual(vd._get_effective_video_codec(), "libx264")
 
-    def test_get_configured_video_codec_uses_stable_default_when_unset(self):
+    def test_get_configured_video_codec_uses_auto_default_when_unset(self):
         """
-        WebUI 的“默认”模式不会持久化 video_codec。后端必须在配置缺失时继续
-        明确返回 libx264，不能把空值直接交给 MoviePy 或 FFmpeg 自行决定。
+        未配置 video_codec 时默认使用保守版 auto（仅自动探测 N 卡与 Mac 硬件编码），
+        探测不通过时自动回落 libx264。
         """
         config.app.pop("video_codec", None)
 
-        self.assertEqual(vd._get_configured_video_codec(), "libx264")
+        self.assertEqual(vd._get_configured_video_codec(), "auto")
+        with patch.object(vd, "_ffmpeg_encoder_usable", return_value=False):
+            self.assertEqual(vd._get_effective_video_codec(), "libx264")
+        with patch.object(vd, "_auto_video_codec_candidates", return_value=("h264_nvenc",)), patch.object(
+            vd, "_ffmpeg_encoder_usable", return_value=True
+        ):
+            self.assertEqual(vd._get_effective_video_codec(), "h264_nvenc")
+
+    def test_auto_video_codec_skips_runtime_disabled_encoder(self):
+        config.app["video_codec"] = "auto"
+        vd._runtime_disabled_video_codecs.add("h264_nvenc")
+        with patch.object(vd, "_auto_video_codec_candidates", return_value=("h264_nvenc",)), patch.object(
+            vd, "_ffmpeg_encoder_usable", return_value=True
+        ):
+            self.assertEqual(vd._get_effective_video_codec(), "libx264")
+
+    def test_auto_video_codec_candidates_stay_conservative_across_platforms(self):
+        with patch.object(vd.sys, "platform", "darwin"):
+            self.assertEqual(vd._auto_video_codec_candidates(), ("h264_videotoolbox",))
+        with patch.object(vd.sys, "platform", "win32"):
+            self.assertEqual(vd._auto_video_codec_candidates(), ("h264_nvenc",))
+        with patch.object(vd.sys, "platform", "linux"):
+            self.assertEqual(vd._auto_video_codec_candidates(), ("h264_nvenc",))
+
+    def test_ffmpeg_encoder_usable_returns_false_on_probe_error_or_timeout(self):
+        with patch.object(vd, "_ffmpeg_encoder_exists", return_value=True), patch.object(
+            vd.subprocess, "run", return_value=types.SimpleNamespace(returncode=1, stderr="no nvenc")
+        ):
+            self.assertFalse(vd._ffmpeg_encoder_usable("ffmpeg", "h264_nvenc"))
+        vd._ffmpeg_encoder_usable.cache_clear()
+        with patch.object(vd, "_ffmpeg_encoder_exists", return_value=True), patch.object(
+            vd.subprocess, "run", side_effect=subprocess.TimeoutExpired("ffmpeg", 5)
+        ):
+            self.assertFalse(vd._ffmpeg_encoder_usable("ffmpeg", "h264_nvenc"))
+        vd._ffmpeg_encoder_usable.cache_clear()
+        with patch.object(vd, "_ffmpeg_encoder_exists", return_value=True), patch.object(
+            vd.subprocess, "run", return_value=types.SimpleNamespace(returncode=0, stderr="")
+        ):
+            self.assertTrue(vd._ffmpeg_encoder_usable("ffmpeg", "h264_nvenc"))
 
     def test_get_configured_video_codec_preserves_explicit_libx264(self):
         """

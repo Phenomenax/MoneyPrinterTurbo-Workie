@@ -100,6 +100,7 @@ def _get_clip_processing_concurrency() -> int:
         concurrency = _CLIP_PROCESSING_CONCURRENCY
     return max(1, min(8, concurrency))
 _DEFAULT_VIDEO_CODEC = "libx264"
+_AUTO_VIDEO_CODEC = "auto"
 # ffmpeg 串联片段期间没有阶段日志，`subprocess.run` 又阻塞到进程退出，耗时拼接在
 # 日志上表现为“无输出”。这里按间隔记录存活信息，便于区分编码中与已经卡死。
 _FFMPEG_CONCAT_HEARTBEAT_SECONDS = 30.0
@@ -111,6 +112,7 @@ _SUBTITLE_SPRING_DURATION_SECONDS = 0.18
 _MIN_SUBTITLE_SPRING_SCALE = 0.05
 _MAX_SUBTITLE_SPRING_SCALE = 1.35
 _SUPPORTED_VIDEO_CODECS = (
+    "auto",
     "libx264",
     "h264_nvenc",
     "h264_amf",
@@ -118,6 +120,7 @@ _SUPPORTED_VIDEO_CODECS = (
     "h264_mf",
     "h264_videotoolbox",
 )
+_HARDWARE_PROBE_TIMEOUT_SECONDS = 5
 _runtime_disabled_video_codecs = set()
 # MoviePy pipes sRGB frames, and ffmpeg's default RGB→YUV matrix is BT.601 with no color tags,
 # while players and YouTube decode untagged HD as BT.709 and shift the colors. Convert with the
@@ -312,12 +315,12 @@ def _get_configured_video_codec() -> str:
     """
     读取用户配置的视频编码器。
 
-    该配置面向高级用户，用于尝试启用 NVENC/AMF/QSV/VideoToolbox 等硬件
-    编码。这里刻意只允许固定白名单，避免开放任意 FFmpeg 参数后，用户填错
-    参数导致输出格式不可控，甚至让生成任务在后续阶段才失败。
+    未配置时默认使用 ``auto``，仅自动探测最稳定的硬件编码器（NVIDIA NVENC
+    与 Apple VideoToolbox），探测不通过时回落到 CPU ``libx264``。用户也可以
+    显式指定具体编码器（包括 ``libx264`` 强制 CPU，或 ``h264_qsv``/``h264_amf``）。
     """
     configured_codec = str(
-        config.app.get("video_codec", _DEFAULT_VIDEO_CODEC) or _DEFAULT_VIDEO_CODEC
+        config.app.get("video_codec", _AUTO_VIDEO_CODEC) or _AUTO_VIDEO_CODEC
     ).strip()
     if configured_codec not in _SUPPORTED_VIDEO_CODECS:
         logger.warning(
@@ -326,6 +329,79 @@ def _get_configured_video_codec() -> str:
         )
         return _DEFAULT_VIDEO_CODEC
     return configured_codec
+
+
+def _auto_video_codec_candidates() -> tuple[str, ...]:
+    """Conservative auto-detection candidates: Apple VideoToolbox on macOS, NVIDIA NVENC elsewhere."""
+    if sys.platform == "darwin":
+        return ("h264_videotoolbox",)
+    return ("h264_nvenc",)
+
+
+@lru_cache(maxsize=16)
+def _ffmpeg_encoder_usable(ffmpeg_binary: str, codec: str) -> bool:
+    """
+    通过极小的 1 帧空输出实测硬件编码器是否真正在当前驱动和设备上可用。
+
+    ``ffmpeg -encoders`` 只能证明编译时包含该编码器；实际运行 1 帧编码可以
+    在半秒内排除无显卡、旧驱动、容器未挂载设备等不可用环境，结果按进程缓存。
+    """
+    if codec == _DEFAULT_VIDEO_CODEC:
+        return True
+    if not _ffmpeg_encoder_exists(ffmpeg_binary, codec):
+        return False
+    command = [
+        ffmpeg_binary,
+        "-hide_banner",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=256x256:d=0.04:r=25",
+        "-frames:v",
+        "1",
+        "-c:v",
+        codec,
+        "-pix_fmt",
+        "yuv420p",
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=_HARDWARE_PROBE_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.debug(
+            f"ffmpeg hardware probe failed for {codec}, fallback to {_DEFAULT_VIDEO_CODEC}: {exc}"
+        )
+        return False
+    if result.returncode != 0:
+        logger.debug(
+            f"ffmpeg hardware probe rejected {codec}, fallback to {_DEFAULT_VIDEO_CODEC}: "
+            f"{(result.stderr or '').strip()}"
+        )
+        return False
+    return True
+
+
+def _resolve_auto_video_codec() -> str:
+    ffmpeg_binary = utils.get_ffmpeg_binary()
+    for candidate in _auto_video_codec_candidates():
+        if candidate in _runtime_disabled_video_codecs:
+            continue
+        if _ffmpeg_encoder_usable(ffmpeg_binary, candidate):
+            logger.info(f"auto-selected hardware video codec: {candidate}")
+            return candidate
+    return _DEFAULT_VIDEO_CODEC
 
 
 @lru_cache(maxsize=16)
@@ -366,10 +442,13 @@ def _get_effective_video_codec(preferred_codec: str | None = None) -> str:
     """
     返回本次实际使用的视频编码器。
 
-    用户选择硬件编码器时，先做 FFmpeg encoder 列表检测；如果本进程里已经
-    实际编码失败过，也直接回退，避免一个任务里每个片段都重复失败。
+    默认 ``auto`` 模式仅探测最稳定的硬件编码器（NVIDIA NVENC / Apple
+    VideoToolbox）并做 1 帧可用性实测；用户显式选择硬件编码器时，先做
+    FFmpeg encoder 列表检测；如果本进程里已经实际编码失败过，直接回退。
     """
     selected_codec = preferred_codec or _get_configured_video_codec()
+    if selected_codec == _AUTO_VIDEO_CODEC:
+        return _resolve_auto_video_codec()
     if selected_codec == _DEFAULT_VIDEO_CODEC:
         return _DEFAULT_VIDEO_CODEC
 

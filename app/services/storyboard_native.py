@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import math
 import os
+import shutil
 import tempfile
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -225,70 +227,219 @@ def inspect_clip(filename):
             "audio_offset": min(starts["audio"]) - origin, "audio_samples": counts["audio"]}
 
 
+_MAX_AUTO_NATIVE_THREADS = 8
+
+
+def _resolve_native_threads(threads: int | None) -> int:
+    cpu_count = os.cpu_count() or 2
+    auto_threads = max(2, min(cpu_count, _MAX_AUTO_NATIVE_THREADS))
+    if threads is None or threads <= 0:
+        return auto_threads
+    if threads <= 2 and cpu_count > 2:
+        return auto_threads
+    return min(int(threads), max(cpu_count, 1))
+
+
+def _build_native_video_codec_args(codec: str) -> list[str]:
+    if codec == "h264_nvenc":
+        return ["-c:v", codec, "-preset", "p4", "-cq", "19"]
+    if codec == "h264_videotoolbox":
+        return ["-c:v", codec, "-q:v", "65"]
+    if codec == "h264_qsv":
+        return ["-c:v", codec, "-global_quality", "20"]
+    if codec == "h264_amf":
+        return [
+            "-c:v",
+            codec,
+            "-quality",
+            "balanced",
+            "-rc",
+            "cqp",
+            "-qp_i",
+            "20",
+            "-qp_p",
+            "20",
+        ]
+    if codec == "h264_mf":
+        return ["-c:v", codec]
+    return ["-c:v", "libx264", "-preset", "fast"]
+
+
 def render_native(clips, plans, output_file, *, aspect, threads=2, fit_mode="cover"):
     """Normalize to frame-aligned PCM intermediates; encode AAC once after concatenation."""
+    from loguru import logger
+
     from app.models.schema import VideoAspect
     from app.services import video
     from app.utils import utils
 
     if len(clips) != len(plans) or not clips:
         raise NativeStoryboardError("native material count does not match the shots", stage="combine")
+    render_started = time.monotonic()
     # Validate ALL downloaded outputs before writing a final video. These files
     # are already completed checkpoints: local failures never authorize resubmission.
+    validate_started = time.monotonic()
     media_info = []
     for clip, plan in zip(clips, plans, strict=True):
+        shot_validate_started = time.monotonic()
         try:
-            media_info.append(inspect_clip(clip))
+            info = inspect_clip(clip)
+            media_info.append(info)
+            logger.info(
+                "pipeline timing: stage=audio_validation, shot={}, result=ok, elapsed_s={:.3f}",
+                plan.index,
+                time.monotonic() - shot_validate_started,
+            )
         except Exception as exc:
+            logger.warning(
+                "pipeline timing: stage=audio_validation, shot={}, result=failed, elapsed_s={:.3f}",
+                plan.index,
+                time.monotonic() - shot_validate_started,
+            )
             raise NativeStoryboardError(str(exc), stage="audio_validation", shot=plan.index,
                                         remote_id=plan.remote_task_id) from exc
+    validate_elapsed = time.monotonic() - validate_started
     width, height = VideoAspect(aspect).to_resolution()
+    encode_threads = _resolve_native_threads(threads)
     root = Path(output_file).resolve().parent
     root.mkdir(parents=True, exist_ok=True)
+    primary_codec = video._get_effective_video_codec()
+    codec_attempts = [primary_codec]
+    if primary_codec != "libx264":
+        codec_attempts.append("libx264")
+
+    fallback_reason = ""
+    used_codec = primary_codec
+    concat_codec = ""
+    final_info = None
+    frame_counts = [max(1, math.ceil(info["duration"] * FPS - 1e-7)) for info in media_info]
+
     with tempfile.TemporaryDirectory(prefix="native-render-", dir=root) as temporary:
-        normalized = []
-        frame_counts = []
-        for index, (clip, info) in enumerate(zip(clips, media_info, strict=True)):
-            duration = info["duration"]
-            frames = max(1, math.ceil(duration * FPS - 1e-7))
-            frame_counts.append(frames)
-            padded_seconds = frames / FPS
-            samples = frames * (SAMPLE_RATE // FPS)
-            fade = min(FADE_SECONDS, duration / 2)
-            scale = (f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
-                     if fit_mode == "cover" else
-                     f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2")
-            visual_filter = (
-                f"setpts=PTS-STARTPTS,{scale},setsar=1,"
-                f"tpad=start_duration={info['video_offset']:.9f}:start_mode=clone,"
-                f"fps={FPS},tpad=stop_mode=clone:stop_duration={padded_seconds:.9f},"
-                f"trim=end_frame={frames},setpts=PTS-STARTPTS"
-            )
-            audio_filter = (
-                f"asetpts=PTS-STARTPTS,aresample={SAMPLE_RATE}:async=1:first_pts=0,"
-                f"aformat=sample_fmts=s16:channel_layouts=stereo,"
-                f"adelay={round(info['audio_offset'] * SAMPLE_RATE)}S:all=1,"
-                f"afade=t=in:st=0:d={fade:.9f},"
-                f"afade=t=out:st={duration - fade:.9f}:d={fade:.9f},"
-                f"apad=whole_len={samples},atrim=end_sample={samples},asetpts=N/SR/TB"
-            )
-            target = str(Path(temporary) / f"shot-{index:04d}.mkv")
-            command = [utils.get_ffmpeg_binary(), "-y", "-v", "error", "-i", str(clip),
-                       "-map", "0:v:0", "-map", "0:a:0", "-vf", visual_filter,
-                       "-af", audio_filter, "-c:v", "libx264", "-preset", "fast",
-                       "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-ar", str(SAMPLE_RATE),
-                       "-ac", "2", "-threads", str(threads or 2), target]
-            result = video._run_concat_with_heartbeat(command, target)
-            if result.returncode:
-                raise NativeStoryboardError("native normalization failed: " + (result.stderr or ""),
-                                            stage="combine", shot=plans[index].index,
-                                            remote_id=plans[index].remote_task_id)
-            normalized.append(target)
-        staged = str(Path(temporary) / "final.mp4")
-        video.concat_video_clips_with_ffmpeg(normalized, staged, threads, temporary,
-                                            stream_copy=True, preserve_audio=True)
-        final_info = inspect_clip(staged)
-        os.replace(staged, output_file)
+        for attempt_index, codec in enumerate(codec_attempts):
+            attempt_dir = Path(temporary) / f"attempt-{attempt_index}-{codec}"
+            attempt_dir.mkdir(parents=True, exist_ok=True)
+            attempt_started = time.monotonic()
+            encode_started = attempt_started
+            normalized = []
+            try:
+                codec_args = _build_native_video_codec_args(codec)
+                for index, (clip, info, frames) in enumerate(
+                    zip(clips, media_info, frame_counts, strict=True)
+                ):
+                    shot_started = time.monotonic()
+                    duration = info["duration"]
+                    padded_seconds = frames / FPS
+                    samples = frames * (SAMPLE_RATE // FPS)
+                    fade = min(FADE_SECONDS, duration / 2)
+                    scale = (
+                        f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
+                        if fit_mode == "cover"
+                        else f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+                    )
+                    visual_filter = (
+                        f"setpts=PTS-STARTPTS,{scale},setsar=1,"
+                        f"tpad=start_duration={info['video_offset']:.9f}:start_mode=clone,"
+                        f"fps={FPS},tpad=stop_mode=clone:stop_duration={padded_seconds:.9f},"
+                        f"trim=end_frame={frames},setpts=PTS-STARTPTS"
+                    )
+                    audio_filter = (
+                        f"asetpts=PTS-STARTPTS,aresample={SAMPLE_RATE}:async=1:first_pts=0,"
+                        f"aformat=sample_fmts=s16:channel_layouts=stereo,"
+                        f"adelay={round(info['audio_offset'] * SAMPLE_RATE)}S:all=1,"
+                        f"afade=t=in:st=0:d={fade:.9f},"
+                        f"afade=t=out:st={duration - fade:.9f}:d={fade:.9f},"
+                        f"apad=whole_len={samples},atrim=end_sample={samples},asetpts=N/SR/TB"
+                    )
+                    target = str(attempt_dir / f"shot-{index:04d}.mkv")
+                    command = [
+                        utils.get_ffmpeg_binary(), "-y", "-v", "error", "-i", str(clip),
+                        "-map", "0:v:0", "-map", "0:a:0", "-vf", visual_filter,
+                        "-af", audio_filter, *codec_args,
+                        "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-ar", str(SAMPLE_RATE),
+                        "-ac", "2", "-threads", str(encode_threads), target,
+                    ]
+                    result = video._run_concat_with_heartbeat(command, target)
+                    shot_elapsed = time.monotonic() - shot_started
+                    if result.returncode:
+                        logger.warning(
+                            "pipeline timing: stage=combine_encode, shot={}, codec={}, result=failed, elapsed_s={:.3f}",
+                            plans[index].index,
+                            codec,
+                            shot_elapsed,
+                        )
+                        raise NativeStoryboardError(
+                            "native normalization failed: " + (result.stderr or ""),
+                            stage="combine",
+                            shot=plans[index].index,
+                            remote_id=plans[index].remote_task_id,
+                        )
+                    logger.info(
+                        "pipeline timing: stage=combine_encode, shot={}, codec={}, result=ok, elapsed_s={:.3f}",
+                        plans[index].index,
+                        codec,
+                        shot_elapsed,
+                    )
+                    normalized.append(target)
+                encode_elapsed = time.monotonic() - encode_started
+                concat_started = time.monotonic()
+                staged = str(attempt_dir / "final.mp4")
+                concat_codec = video.concat_video_clips_with_ffmpeg(
+                    normalized,
+                    staged,
+                    threads,
+                    str(attempt_dir),
+                    stream_copy=True,
+                    preserve_audio=True,
+                )
+                final_info = inspect_clip(staged)
+                concat_elapsed = time.monotonic() - concat_started
+                if attempt_index > 0:
+                    video._disable_runtime_video_codec(primary_codec, fallback_reason)
+                os.replace(staged, output_file)
+                used_codec = codec
+                logger.info(
+                    "pipeline timing: stage=combine, shots={}, codec={}, concat_codec={}, "
+                    "fallback_from={}, fallback_reason={}, validate_s={:.3f}, encode_s={:.3f}, "
+                    "concat_s={:.3f}, elapsed_s={:.3f}, result=ok",
+                    len(clips),
+                    used_codec,
+                    concat_codec,
+                    primary_codec if attempt_index > 0 else "none",
+                    fallback_reason[:200] if attempt_index > 0 else "",
+                    validate_elapsed,
+                    encode_elapsed,
+                    concat_elapsed,
+                    time.monotonic() - render_started,
+                )
+                break
+            except TimeoutError:
+                shutil.rmtree(attempt_dir, ignore_errors=True)
+                logger.warning(
+                    "pipeline timing: stage=combine, shots={}, codec={}, result=timeout, elapsed_s={:.3f}",
+                    len(clips),
+                    codec,
+                    time.monotonic() - render_started,
+                )
+                raise
+            except Exception as exc:
+                shutil.rmtree(attempt_dir, ignore_errors=True)
+                if attempt_index + 1 < len(codec_attempts):
+                    fallback_reason = str(exc).strip() or type(exc).__name__
+                    logger.warning(
+                        "native normalization with {} failed after {:.3f}s; "
+                        "cleaning temporary outputs and retrying all shots with libx264: {}",
+                        codec,
+                        time.monotonic() - attempt_started,
+                        fallback_reason,
+                    )
+                    continue
+                logger.warning(
+                    "pipeline timing: stage=combine, shots={}, codec={}, result=failed, elapsed_s={:.3f}",
+                    len(clips),
+                    codec,
+                    time.monotonic() - render_started,
+                )
+                raise
     return {"videos": [str(Path(output_file).resolve())], "combined_videos": [],
             "actual_seconds": [info["duration"] for info in media_info],
             "frame_counts": frame_counts, "output_seconds": final_info["duration"]}

@@ -786,3 +786,97 @@ def test_captions_guidance_change_does_not_change_revision_request_hash(board_pa
     )
     second = native.build_generation_plan(parse_native_storyboard(board_path), config)[0]
     assert revision.request_hash(first, config, "16:9") == revision.request_hash(second, config, "16:9")
+
+
+@pytest.mark.parametrize(
+    "codec,expected_tokens",
+    [
+        ("libx264", ["-c:v", "libx264", "-preset", "fast"]),
+        ("h264_nvenc", ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "19"]),
+        ("h264_qsv", ["-c:v", "h264_qsv", "-global_quality", "20"]),
+        ("h264_amf", ["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp"]),
+        ("h264_videotoolbox", ["-c:v", "h264_videotoolbox", "-q:v", "65"]),
+        ("h264_mf", ["-c:v", "h264_mf"]),
+    ],
+)
+def test_native_video_codec_args_support_all_configured_encoders(codec, expected_tokens):
+    args = native._build_native_video_codec_args(codec)
+    for token in expected_tokens:
+        assert token in args
+
+
+def test_resolve_native_threads_scales_default_cpu_threads(monkeypatch):
+    monkeypatch.setattr(native.os, "cpu_count", lambda: 2)
+    assert native._resolve_native_threads(2) == 2
+    monkeypatch.setattr(native.os, "cpu_count", lambda: 16)
+    assert native._resolve_native_threads(2) == 8
+    assert native._resolve_native_threads(0) == 8
+    assert native._resolve_native_threads(12) == 12
+
+
+def test_render_native_falls_back_to_libx264_and_reencodes_all_shots_consistently(tmp_path, monkeypatch):
+    monkeypatch.setattr(VideoAspect, "to_resolution", lambda self: (160, 90))
+    clip1 = make_clip(tmp_path / "shot1.mkv", 0.3, color="red", frequency=440)
+    clip2 = make_clip(tmp_path / "shot2.mkv", 0.4, color="green", frequency=880)
+    plans = [
+        native.NativeShotPlan(1, "shot 1", 0.3, 2, "remote-1"),
+        native.NativeShotPlan(2, "shot 2", 0.4, 2, "remote-2"),
+    ]
+    output = tmp_path / "final.mp4"
+
+    monkeypatch.setattr(video, "_get_effective_video_codec", lambda: "h264_nvenc")
+    disabled = []
+    monkeypatch.setattr(
+        video,
+        "_disable_runtime_video_codec",
+        lambda codec, reason: disabled.append((codec, reason)),
+    )
+
+    real_run = video._run_concat_with_heartbeat
+    commands_seen = []
+    hw_calls = 0
+
+    def fake_run(command, target):
+        nonlocal hw_calls
+        commands_seen.append((list(command), target))
+        if "h264_nvenc" in command:
+            hw_calls += 1
+            if hw_calls == 1:
+                Path(target).write_bytes(b"partial-hw-shot-1")
+                return SimpleNamespace(returncode=0, stderr="")
+            return SimpleNamespace(returncode=1, stderr="nvenc device busy")
+        return real_run(command, target)
+
+    monkeypatch.setattr(video, "_run_concat_with_heartbeat", fake_run)
+    result = native.render_native([clip1, clip2], plans, str(output), aspect="16:9")
+    assert Path(result["videos"][0]).is_file()
+    assert native.inspect_clip(output)["duration"] == pytest.approx(0.7, abs=0.05)
+
+    hw_attempts = [cmd for cmd, _t in commands_seen if "h264_nvenc" in cmd]
+    cpu_attempts = [cmd for cmd, _t in commands_seen if "libx264" in cmd]
+    assert len(hw_attempts) == 2
+    assert len(cpu_attempts) == 2
+    assert Path(clip1).exists() and Path(clip2).exists()
+    assert disabled and disabled[0][0] == "h264_nvenc"
+    assert "nvenc device busy" in disabled[0][1]
+    assert not list(tmp_path.glob("native-render-*"))
+
+
+def test_render_native_timeout_does_not_retry_with_libx264(tmp_path, monkeypatch):
+    monkeypatch.setattr(VideoAspect, "to_resolution", lambda self: (160, 90))
+    clip1 = make_clip(tmp_path / "shot1.mkv", 0.3)
+    plans = [native.NativeShotPlan(1, "shot 1", 0.3, 2, "remote-1")]
+    monkeypatch.setattr(video, "_get_effective_video_codec", lambda: "h264_nvenc")
+    disabled = []
+    monkeypatch.setattr(video, "_disable_runtime_video_codec", lambda *args: disabled.append(args))
+    calls = []
+
+    def timeout_run(command, target):
+        calls.append(command)
+        raise TimeoutError("ffmpeg concat exceeded 10 seconds")
+
+    monkeypatch.setattr(video, "_run_concat_with_heartbeat", timeout_run)
+    with pytest.raises(TimeoutError, match="exceeded"):
+        native.render_native([clip1], plans, str(tmp_path / "final.mp4"), aspect="16:9")
+    assert len(calls) == 1
+    assert not disabled
