@@ -316,10 +316,24 @@ def _video_payload(
     aspect: VideoAspect,
     endpoint=None,
     *,
+    first_frame: str | None = None,
+    last_frame: str | None = None,
     reference_images: Sequence[str] = (),
     reference_audios: Sequence[str] = (),
 ) -> dict:
     content: list[dict[str, Any]] = [{"type": "text", "text": term}]
+    if first_frame:
+        content.append({
+            "type": "image_url",
+            "image_url": {"url": first_frame},
+            "role": "first_frame",
+        })
+    if last_frame:
+        content.append({
+            "type": "image_url",
+            "image_url": {"url": last_frame},
+            "role": "last_frame",
+        })
     for image_url in reference_images:
         content.append({
             "type": "image_url",
@@ -527,6 +541,8 @@ def generate_coordinated_clip(
     on_task_created: Callable[[str], None] | None = None,
     before_submit: Callable[[], None] | None = None,
     stop_event=None,
+    first_frame: str | None = None,
+    last_frame: str | None = None,
     reference_images: Sequence[str] = (),
     reference_audios: Sequence[str] = (),
 ) -> MaterialInfo:
@@ -550,6 +566,8 @@ def generate_coordinated_clip(
         duration,
         aspect,
         endpoint,
+        first_frame=first_frame,
+        last_frame=last_frame,
         reference_images=reference_images,
         reference_audios=reference_audios,
     )

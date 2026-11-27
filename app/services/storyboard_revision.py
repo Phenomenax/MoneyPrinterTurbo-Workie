@@ -39,9 +39,13 @@ def request_hash(plan, config, aspect):
             aspect,
             volcengine_seedance.endpoint_from_run_config(config),
         )
-    return cp.fingerprint(
-        [config.source, config.endpoint, config.model_family, payload]
-    )
+    fingerprint_items = [config.source, config.endpoint, config.model_family, payload]
+    user_media = tuple(getattr(plan, "user_media", ()) or ())
+    if user_media:
+        fingerprint_items.append(
+            {"user_media": [[item.ref_id, item.role, item.sha256] for item in user_media]}
+        )
+    return cp.fingerprint(fingerprint_items)
 
 
 def copy_clip(source, target, expected):

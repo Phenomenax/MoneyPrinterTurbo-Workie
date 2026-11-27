@@ -5,9 +5,11 @@ preflight every item without importing MPT startup or installing media packages.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import shutil
+import struct
 import tempfile
 import time
 from dataclasses import dataclass, replace
@@ -17,6 +19,7 @@ NATIVE_STORYBOARD_API_VERSION = 1
 FADE_SECONDS = 0.2
 FPS = 30
 SAMPLE_RATE = 48000
+MAX_USER_IMAGE_BYTES = 20 * 1024 * 1024
 _NO_AUDIO_FAMILIES = {"seedance-1.0-pro", "seedance-1.0-pro-fast"}
 
 
@@ -26,6 +29,17 @@ class NativeStoryboardError(ValueError):
         prefix = f"shot {shot}: " if shot is not None else ""
         suffix = f" (remote task {remote_id})" if remote_id else ""
         super().__init__(prefix + message + suffix)
+
+
+@dataclass(frozen=True)
+class ShotUserMedia:
+    ref_id: str
+    role: str
+    file_path: str
+    sha256: str
+    media_type: str
+    size_bytes: int
+    is_anchor: bool = False
 
 
 @dataclass
@@ -38,6 +52,161 @@ class NativeShotPlan:
     material_seconds: float = 0
     material_path: str = ""
     narration: str = ""
+    user_media: tuple[ShotUserMedia, ...] = ()
+
+
+def _sniff_image_metadata(path: Path) -> tuple[str, int, int, int, str]:
+    """Validate a local image file with standard-library header parsing only."""
+    if not path.is_file():
+        raise NativeStoryboardError(f"reference image does not exist: {path.name}")
+    size = path.stat().st_size
+    if size <= 0:
+        raise NativeStoryboardError(f"reference image is empty: {path.name}")
+    if size > MAX_USER_IMAGE_BYTES:
+        raise NativeStoryboardError(
+            f"reference image exceeds {MAX_USER_IMAGE_BYTES // (1024 * 1024)}MB limit: {path.name}"
+        )
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        head = stream.read(65536)
+        digest.update(head)
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    sha = digest.hexdigest()
+
+    if len(head) >= 24 and head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+        width, height = struct.unpack(">II", head[16:24])
+        if width > 0 and height > 0:
+            return "image/png", width, height, size, sha
+    if len(head) >= 3 and head[:3] == b"\xff\xd8\xff":
+        dims = _jpeg_dimensions(head)
+        if dims is not None:
+            return "image/jpeg", dims[0], dims[1], size, sha
+        return "image/jpeg", 0, 0, size, sha
+    if len(head) >= 30 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp", 0, 0, size, sha
+    if len(head) >= 26 and head[:2] == b"BM":
+        width, height = struct.unpack("<ii", head[18:26])
+        return "image/bmp", abs(width), abs(height), size, sha
+    raise NativeStoryboardError(
+        f"unsupported or corrupted reference image format (expected JPG/PNG/WEBP/BMP): {path.name}"
+    )
+
+
+def _jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
+    index = 2
+    length = len(data)
+    while index + 4 <= length:
+        if data[index] != 0xFF:
+            break
+        while index < length and data[index] == 0xFF:
+            index += 1
+        if index >= length:
+            break
+        marker = data[index]
+        index += 1
+        if marker in {0xD8, 0xD9, 0x01} or 0xD0 <= marker <= 0xD7:
+            continue
+        if index + 2 > length:
+            break
+        seg_len = struct.unpack(">H", data[index : index + 2])[0]
+        if seg_len < 2 or index + seg_len > length:
+            break
+        if marker in {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}:
+            if seg_len >= 7:
+                height, width = struct.unpack(">HH", data[index + 3 : index + 7])
+                if width > 0 and height > 0:
+                    return width, height
+            break
+        index += seg_len
+    return None
+
+
+def _validate_shot_media(shot, run_config, meta_cache: dict[str, tuple[str, int, int, int, str]]) -> tuple[ShotUserMedia, ...]:
+    bindings = tuple(getattr(shot, "reference_media", ()) or ())
+    if not bindings:
+        return ()
+
+    supports_first = getattr(run_config, "supports_first_frame", True)
+    supports_last = getattr(run_config, "supports_last_frame", True)
+    supports_ref = getattr(
+        run_config,
+        "supports_reference_image",
+        getattr(run_config, "model_family", "") not in _NO_AUDIO_FAMILIES,
+    )
+    max_refs = getattr(run_config, "max_reference_images", 20 if run_config.source == "wan3" else 9)
+    exclusive = getattr(run_config, "keyframe_reference_exclusive", run_config.source == "wan3")
+
+    has_explicit_keyframe = any(
+        b.role in {"first_frame", "last_frame"} and not b.is_anchor for b in bindings
+    )
+    resolved: list[ShotUserMedia] = []
+    for binding in bindings:
+        role = binding.role
+        if binding.is_anchor:
+            if not supports_ref:
+                continue
+            if exclusive and has_explicit_keyframe:
+                continue
+        if role == "first_frame" and not supports_first:
+            raise NativeStoryboardError(
+                f"模型 {run_config.model_family} 不支持首帧图生视频（first_frame）",
+                shot=shot.index,
+            )
+        if role == "last_frame" and not supports_last:
+            raise NativeStoryboardError(
+                f"模型 {run_config.model_family} 不支持尾帧控制（last_frame）",
+                shot=shot.index,
+            )
+        if role == "reference_image" and not supports_ref:
+            raise NativeStoryboardError(
+                f"模型 {run_config.model_family} 不支持参考图模式（reference_image），"
+                "请改用首帧模式或切换至 Wan3 / Seedance 2.x",
+                shot=shot.index,
+            )
+        path_key = str(binding.path)
+        if path_key not in meta_cache:
+            try:
+                meta_cache[path_key] = _sniff_image_metadata(Path(path_key))
+            except NativeStoryboardError as exc:
+                raise NativeStoryboardError(str(exc), shot=shot.index) from exc
+        media_type, _w, _h, size, sha = meta_cache[path_key]
+        resolved.append(
+            ShotUserMedia(
+                ref_id=binding.ref_id,
+                role=role,
+                file_path=path_key,
+                sha256=sha,
+                media_type=media_type,
+                size_bytes=size,
+                is_anchor=binding.is_anchor,
+            )
+        )
+
+    first_count = sum(1 for item in resolved if item.role == "first_frame")
+    last_count = sum(1 for item in resolved if item.role == "last_frame")
+    ref_count = sum(1 for item in resolved if item.role == "reference_image")
+    if first_count > 1:
+        raise NativeStoryboardError("单个镜头最多只能指定 1 张首帧图片（first_frame）", shot=shot.index)
+    if last_count > 1:
+        raise NativeStoryboardError("单个镜头最多只能指定 1 张尾帧图片（last_frame）", shot=shot.index)
+    if last_count == 1 and first_count == 0 and shot.index == 1:
+        raise NativeStoryboardError(
+            "第 1 镜使用尾帧图片（last_frame）时必须同时指定首帧图片（first_frame）",
+            shot=shot.index,
+        )
+    if exclusive and (first_count > 0 or last_count > 0) and ref_count > 0:
+        raise NativeStoryboardError(
+            f"模型 {run_config.model_family} 不允许在同一镜头内混用首尾帧（first_frame/last_frame）"
+            "与参考图（reference_image）",
+            shot=shot.index,
+        )
+    if ref_count > max_refs:
+        raise NativeStoryboardError(
+            f"模型 {run_config.model_family} 单镜最多支持 {max_refs} 张参考图，当前有 {ref_count} 张",
+            shot=shot.index,
+        )
+    return tuple(resolved)
 
 
 def validate_native_arguments(arguments):
@@ -105,8 +274,10 @@ def build_generation_plan(storyboard, run_config):
     if not hasattr(storyboard, "narration_voice") or not hasattr(storyboard, "captions_guidance"):
         raise NativeStoryboardError("native storyboard must use parse_native_storyboard")
     visual_continuity = (getattr(storyboard, "visual_continuity", "") or "").strip()
+    media_meta_cache: dict[str, tuple[str, int, int, int, str]] = {}
     plans = []
     for position, shot in enumerate(storyboard.shots, start=1):
+        user_media = _validate_shot_media(shot, run_config, media_meta_cache)
         milliseconds = round(shot.planned_end_seconds * 1000) - round(shot.planned_start_seconds * 1000)
         if milliseconds <= 0:
             raise NativeStoryboardError("planned duration must be positive", shot=shot.index)
@@ -170,6 +341,7 @@ def build_generation_plan(storyboard, run_config):
                 milliseconds / 1000,
                 seconds,
                 narration=shot.narration,
+                user_media=user_media,
             )
         )
     return plans

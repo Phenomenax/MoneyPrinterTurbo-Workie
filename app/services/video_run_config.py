@@ -66,18 +66,30 @@ class ModelFamily:
     # Native-audio models get an explicit ``generate_audio=false``; older
     # models do not document the field and must not depend on it.
     sends_generate_audio: bool
+    supports_first_frame: bool = True
+    supports_last_frame: bool = True
+    supports_reference_image: bool = True
+    max_reference_images: int = 9
+    keyframe_reference_exclusive: bool = False
 
 
-WAN3_FAMILY = ModelFamily("wan3", 2, 30, ("480P", "720P", "1080P"), "1080P", False)
+WAN3_FAMILY = ModelFamily(
+    "wan3", 2, 30, ("480P", "720P", "1080P"), "1080P", False,
+    supports_first_frame=True,
+    supports_last_frame=True,
+    supports_reference_image=True,
+    max_reference_images=20,
+    keyframe_reference_exclusive=True,
+)
 SEEDANCE_FAMILIES = {
     family.name: family
     for family in (
-        ModelFamily("seedance-2.0", 4, 15, ("480p", "720p", "1080p"), "1080p", True),
-        ModelFamily("seedance-2.0-fast", 4, 15, ("480p", "720p"), "720p", True),
-        ModelFamily("seedance-2.0-mini", 4, 15, ("480p", "720p"), "720p", True),
-        ModelFamily("seedance-2.5", 4, 30, ("480p", "720p", "1080p"), "1080p", True),
-        ModelFamily("seedance-1.0-pro", 2, 12, ("480p", "720p", "1080p"), "1080p", False),
-        ModelFamily("seedance-1.0-pro-fast", 2, 12, ("480p", "720p", "1080p"), "1080p", False),
+        ModelFamily("seedance-2.0", 4, 15, ("480p", "720p", "1080p"), "1080p", True, True, True, True, 9, False),
+        ModelFamily("seedance-2.0-fast", 4, 15, ("480p", "720p"), "720p", True, True, True, True, 9, False),
+        ModelFamily("seedance-2.0-mini", 4, 15, ("480p", "720p"), "720p", True, True, True, True, 9, False),
+        ModelFamily("seedance-2.5", 4, 30, ("480p", "720p", "1080p"), "1080p", True, True, True, True, 9, False),
+        ModelFamily("seedance-1.0-pro", 2, 12, ("480p", "720p", "1080p"), "1080p", False, True, True, False, 0, False),
+        ModelFamily("seedance-1.0-pro-fast", 2, 12, ("480p", "720p", "1080p"), "1080p", False, True, True, False, 0, False),
     )
 }
 _SEEDANCE_RESOLUTIONS = frozenset({"480p", "720p", "1080p"})
@@ -106,10 +118,24 @@ class VideoRunConfig:
     # ``None`` means the entry point did not capture network settings.
     proxies: tuple[tuple[str, str], ...] | None = field(default=None, repr=False)
     tls_verify: bool | None = None
+    supports_first_frame: bool = True
+    supports_last_frame: bool = True
+    supports_reference_image: bool = True
+    max_reference_images: int = 9
+    keyframe_reference_exclusive: bool = False
 
     @property
     def display_name(self) -> str:
         return SOURCE_LABELS[self.source]
+
+    def image_capabilities(self) -> dict[str, object]:
+        return {
+            "supports_first_frame": self.supports_first_frame,
+            "supports_last_frame": self.supports_last_frame,
+            "supports_reference_image": self.supports_reference_image,
+            "max_reference_images": self.max_reference_images,
+            "keyframe_reference_exclusive": self.keyframe_reference_exclusive,
+        }
 
     def proxy_map(self) -> dict[str, str] | None:
         return None if self.proxies is None else dict(self.proxies)
@@ -410,6 +436,11 @@ def _resolve_source(environ: Mapping[str, str], source: str, storyboard_resoluti
         concurrency=concurrency,
         send_generate_audio=family.sends_generate_audio,
         generate_audio=False,
+        supports_first_frame=family.supports_first_frame,
+        supports_last_frame=family.supports_last_frame,
+        supports_reference_image=family.supports_reference_image,
+        max_reference_images=family.max_reference_images,
+        keyframe_reference_exclusive=family.keyframe_reference_exclusive,
     )
 
 

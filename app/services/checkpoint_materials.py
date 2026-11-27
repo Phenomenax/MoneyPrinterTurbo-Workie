@@ -46,6 +46,11 @@ def prepare(requests, run_config, material_directory):
         inputs = [prompt, seconds, run_config.summary()]
         if getattr(run_config, "generate_audio", False):
             inputs.append({"storyboard_audio_mode": "native"})
+        user_media = tuple(getattr(plan, "user_media", ()) or ())
+        if user_media:
+            inputs.append(
+                {"user_media": [[item.ref_id, item.role, item.sha256] for item in user_media]}
+            )
         identity = checkpoints.fingerprint(inputs)
         record = checkpoint.clip(plan.index)
         if record.get("identity") and record["identity"] != identity:

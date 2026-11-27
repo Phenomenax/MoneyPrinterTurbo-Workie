@@ -40,8 +40,27 @@ class Storyboard:
 
 
 @dataclass(frozen=True)
+class StoryboardMediaRef:
+    ref_id: str
+    role: str
+    path: str
+    resolved_path: str
+    shots: tuple[int, ...]
+    anchor_shots: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class ShotMediaBinding:
+    ref_id: str
+    role: str
+    path: str
+    is_anchor: bool = False
+
+
+@dataclass(frozen=True)
 class NativeStoryboardShot(StoryboardShot):
     music_sfx: str = ""
+    reference_media: tuple[ShotMediaBinding, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -51,6 +70,7 @@ class NativeStoryboard(Storyboard):
     music_mood: str = ""
     resolution: str | None = None
     visual_continuity: str = ""
+    reference_media: tuple[StoryboardMediaRef, ...] = ()
 
 
 def _section_match(text: str, name: str) -> re.Match[str]:
@@ -410,6 +430,163 @@ def parse_storyboard(path: str | Path, *, require_shot_timing: bool = False) -> 
     return _parse_storyboard_text(text, base_line, require_shot_timing=require_shot_timing)
 
 
+_VALID_MEDIA_ROLES = frozenset({"first_frame", "last_frame", "reference_image"})
+_MEDIA_REF_ID = re.compile(r"^`?@?(img[1-9]\d*)`?$", re.IGNORECASE)
+
+
+def _parse_shot_selector(raw: str, total_shots: int, *, allow_none: bool = False) -> tuple[int, ...]:
+    token = raw.strip().lower()
+    if allow_none and token in {"none", "—", "–", "-", ""}:
+        return ()
+    if token == "all":
+        return tuple(range(1, total_shots + 1))
+    result: list[int] = []
+    for part in re.split(r"[,，\s]+", token):
+        if not part:
+            continue
+        if not re.fullmatch(r"\d+", part):
+            raise ValueError(f"storyboard Reference media has invalid shot number: {part}")
+        number = int(part)
+        if not 1 <= number <= total_shots:
+            raise ValueError(
+                f"storyboard Reference media shot {number} is out of range 1..{total_shots}"
+            )
+        if number not in result:
+            result.append(number)
+    if not result and not allow_none:
+        raise ValueError("storyboard Reference media requires at least one valid shot number")
+    return tuple(result)
+
+
+def _resolve_media_path(raw: str, board_dir: Path) -> tuple[str, str]:
+    cleaned = raw.strip().strip("`").strip()
+    if not cleaned or "\\" in cleaned:
+        raise ValueError(f"storyboard Reference media path must be a relative POSIX path: {raw}")
+    rel = Path(cleaned)
+    if rel.is_absolute() or any(part in {"", ".", ".."} for part in rel.parts):
+        raise ValueError(f"storyboard Reference media path must stay within the storyboard directory: {raw}")
+    resolved = (board_dir / rel).resolve()
+    if not resolved.is_relative_to(board_dir):
+        raise ValueError(f"storyboard Reference media path escapes the storyboard directory: {raw}")
+    return rel.as_posix(), str(resolved)
+
+
+def _parse_reference_media(
+    text: str, board_path: str | Path, total_shots: int
+) -> tuple[StoryboardMediaRef, ...]:
+    try:
+        section = _section(text, "Reference media")
+    except ValueError:
+        return ()
+    if _is_silence_marker(section):
+        return ()
+    board_dir = Path(board_path).expanduser().resolve().parent
+    refs: list[StoryboardMediaRef] = []
+    seen_ids: set[str] = set()
+    for raw_line in section.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        line = re.sub(r"^[-*•]\s+", "", line)
+        parts = [part.strip() for part in line.split("|")]
+        if len(parts) < 4:
+            raise ValueError(f"storyboard Reference media entry is malformed: {raw_line.strip()}")
+        id_match = _MEDIA_REF_ID.fullmatch(parts[0])
+        if not id_match:
+            raise ValueError(f"storyboard Reference media has invalid ID: {parts[0]}")
+        ref_id = id_match.group(1).lower()
+        if ref_id in seen_ids:
+            raise ValueError(f"storyboard Reference media has duplicate ID: {ref_id}")
+        seen_ids.add(ref_id)
+
+        fields: dict[str, str] = {}
+        for part in parts[1:]:
+            if ":" not in part:
+                raise ValueError(f"storyboard Reference media field is missing ':': {part}")
+            key, value = part.split(":", 1)
+            key = key.strip().lower()
+            if key in fields:
+                raise ValueError(f"storyboard Reference media has duplicate field: {key}")
+            fields[key] = value.strip()
+
+        role = fields.get("role", "").strip().lower()
+        if role not in _VALID_MEDIA_ROLES:
+            raise ValueError(
+                f"storyboard Reference media {ref_id} has unsupported role: {role!r}"
+            )
+        if "shots" not in fields:
+            raise ValueError(f"storyboard Reference media {ref_id} is missing shots")
+        shots = _parse_shot_selector(fields["shots"], total_shots)
+        if "path" not in fields:
+            raise ValueError(f"storyboard Reference media {ref_id} is missing path")
+        rel_path, resolved_path = _resolve_media_path(fields["path"], board_dir)
+
+        anchor_shots: tuple[int, ...] = ()
+        if "anchor" in fields:
+            anchor_shots = _parse_shot_selector(fields["anchor"], total_shots, allow_none=True)
+            anchor_shots = tuple(s for s in anchor_shots if s not in shots)
+        elif role == "first_frame" and total_shots > 1:
+            # Default dual-anchor behavior: keep user's original image as the primary
+            # subject anchor on subsequent shots unless explicitly opted out via `anchor: none`.
+            first_max = max(shots)
+            anchor_shots = tuple(s for s in range(first_max + 1, total_shots + 1) if s not in shots)
+
+        refs.append(
+            StoryboardMediaRef(
+                ref_id=ref_id,
+                role=role,
+                path=rel_path,
+                resolved_path=resolved_path,
+                shots=shots,
+                anchor_shots=anchor_shots,
+            )
+        )
+    return tuple(refs)
+
+
+def _bind_media_to_shots(
+    shots: tuple[StoryboardShot, ...],
+    media_refs: tuple[StoryboardMediaRef, ...],
+) -> tuple[NativeStoryboardShot, ...]:
+    if not media_refs:
+        return shots  # type: ignore[return-value]
+    bound: list[NativeStoryboardShot] = []
+    for shot in shots:
+        assert isinstance(shot, NativeStoryboardShot)
+        items: list[ShotMediaBinding] = []
+        for ref in media_refs:
+            if shot.index in ref.shots:
+                items.append(
+                    ShotMediaBinding(
+                        ref_id=ref.ref_id,
+                        role=ref.role,
+                        path=ref.resolved_path,
+                        is_anchor=False,
+                    )
+                )
+            elif shot.index in ref.anchor_shots:
+                items.append(
+                    ShotMediaBinding(
+                        ref_id=ref.ref_id,
+                        role="reference_image",
+                        path=ref.resolved_path,
+                        is_anchor=True,
+                    )
+                )
+        bound.append(
+            NativeStoryboardShot(
+                index=shot.index,
+                prompt=shot.prompt,
+                narration=shot.narration,
+                planned_start_seconds=shot.planned_start_seconds,
+                planned_end_seconds=shot.planned_end_seconds,
+                music_sfx=shot.music_sfx,
+                reference_media=tuple(items),
+            )
+        )
+    return tuple(bound)
+
+
 def parse_native_storyboard(path: str | Path) -> NativeStoryboard:
     """Opt-in audio fields; the legacy parser and its serialized shape stay intact."""
     text, base_line = _load_text(path)
@@ -454,11 +631,15 @@ def parse_native_storyboard(path: str | Path) -> NativeStoryboard:
     if _is_silence_marker(captions_guidance):
         captions_guidance = ""
 
+    media_refs = _parse_reference_media(text, path, len(board.shots))
+    shots = _bind_media_to_shots(board.shots, media_refs)
+
     return NativeStoryboard(
         resolution=resolution, video_script=board.video_script, video_terms=board.video_terms,
-        aspect=board.aspect, title=board.title, shots=board.shots,
+        aspect=board.aspect, title=board.title, shots=shots,
         narration_voice=guidance("Narration voice"),
         captions_guidance=captions_guidance,
         music_mood=music_mood,
         visual_continuity=visual_continuity,
+        reference_media=media_refs,
     )

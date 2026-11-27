@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import io
 import math
+import mimetypes
 import os
+import re
 import subprocess
 import threading
 import time
@@ -22,6 +24,7 @@ from app.utils import utils
 SERIAL_REFERENCE_ENV = "MPT_STORYBOARD_SERIAL_REFERENCE"
 DEFAULT_AUDIO_REFERENCE_MAX_SECONDS = 10.0
 MAX_AUDIO_REFERENCE_BYTES = 14 * 1024 * 1024
+WAN3_INLINE_IMAGE_MAX_BYTES = 4 * 1024 * 1024
 VAD_SAMPLE_RATE = 16000
 VOICE_PRE_ROLL_SECONDS = 0.2
 MUSIC_SPEECH_MARGIN_SECONDS = 0.3
@@ -59,10 +62,34 @@ class ShotReferences:
     audio_role: str = ""
     anchor_source_shot: int | None = None
     tail_source_shot: int | None = None
+    first_frame_uri: str | None = None
+    first_frame_path: str | None = None
+    first_frame_ref_id: str | None = None
+    last_frame_uri: str | None = None
+    last_frame_path: str | None = None
+    last_frame_ref_id: str | None = None
+    image_paths: tuple[str | None, ...] = ()
+    image_ref_ids: tuple[str | None, ...] = ()
 
     @property
     def has_media(self) -> bool:
-        return bool(self.image_data_uris or self.audio_path or self.audio_data_uri)
+        return bool(
+            self.first_frame_uri
+            or self.first_frame_path
+            or self.last_frame_uri
+            or self.last_frame_path
+            or self.image_data_uris
+            or self.image_paths
+            or self.audio_path
+            or self.audio_data_uri
+        )
+
+
+def image_file_to_data_uri(image_path: str | Path, media_type: str = "") -> str:
+    path = Path(image_path)
+    mime = (media_type or "").strip() or mimetypes.guess_type(path.name)[0] or "image/jpeg"
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{encoded}"
 
 
 def _has_spoken_narration(plan: Any) -> bool:
@@ -766,6 +793,32 @@ def audio_file_to_data_uri(audio_path: str | Path) -> str:
     return f"data:audio/mp3;base64,{encoded}"
 
 
+def _replace_media_placeholders(prompt: str, refs: ShotReferences, *, provider: str) -> str:
+    """Translate neutral @imgN placeholders into provider-native reference syntax."""
+    mapping: dict[str, str] = {}
+    if refs.first_frame_ref_id:
+        mapping[refs.first_frame_ref_id.lower()] = (
+            "首帧画面" if provider == "volcengine_seedance" else "the first frame"
+        )
+    if refs.last_frame_ref_id:
+        mapping[refs.last_frame_ref_id.lower()] = (
+            "尾帧画面" if provider == "volcengine_seedance" else "the last frame"
+        )
+    for position, ref_id in enumerate(refs.image_ref_ids, start=1):
+        if ref_id:
+            mapping[ref_id.lower()] = (
+                f"@图片{position}" if provider == "volcengine_seedance" else f"@Image{position}"
+            )
+    if not mapping:
+        return prompt
+
+    def repl(match: re.Match[str]) -> str:
+        key = match.group(1).lower()
+        return mapping.get(key, match.group(0))
+
+    return re.sub(r"@(img[1-9]\d*)\b", repl, prompt, flags=re.IGNORECASE)
+
+
 def augment_prompt_with_references(
     prompt: str,
     refs: ShotReferences,
@@ -774,16 +827,109 @@ def augment_prompt_with_references(
     include_audio: bool | None = None,
 ) -> str:
     """Prepend provider-specific continuity bindings for reference images and audio."""
-    has_images = bool(refs.image_data_uris)
+    has_first = bool(refs.first_frame_uri or refs.first_frame_path)
+    has_last = bool(refs.last_frame_uri or refs.last_frame_path)
+    has_images = bool(refs.image_data_uris or refs.image_paths)
     has_audio = (
         bool(refs.audio_path or refs.audio_data_uri)
         if include_audio is None
         else bool(include_audio)
     )
-    if not has_images and not has_audio:
+    if not has_first and not has_last and not has_images and not has_audio:
         return prompt
 
+    prompt = _replace_media_placeholders(prompt, refs, provider=provider)
+    has_user_images = (
+        has_first
+        or has_last
+        or any(role in {"user_reference", "user_anchor"} for role in refs.image_roles)
+    )
+
     parts: list[str] = []
+    if has_user_images:
+        if provider == "volcengine_seedance":
+            if has_first and has_last:
+                parts.append(
+                    "首尾帧控制说明：以提供的首帧画面作为起始画面、尾帧画面作为结束画面，平滑自然地衔接中间动作与镜头运动，保持主体与场景一致。"
+                )
+            elif has_first:
+                parts.append(
+                    "首帧控制说明：以提供的首帧画面作为起始画面自然展开动态动作与运镜，严格保持首帧中的主体外观、构图与场景风格。"
+                )
+            if has_images:
+                descs: list[str] = []
+                for idx, role in enumerate(refs.image_roles, start=1):
+                    if role == "user_reference":
+                        descs.append(
+                            f"@图片{idx}为用户提供的原始参考图，请严格保持与@图片{idx}一致的主体外观、关键细节与核心视觉风格"
+                        )
+                    elif role == "user_anchor":
+                        descs.append(
+                            f"@图片{idx}为用户提供的原始主体锚定图，请全程严格保持与@图片{idx}一致的人物/商品外观、细节与画风"
+                        )
+                    elif role == "previous_tail":
+                        descs.append(f"@图片{idx}为上一镜头的近尾画面，用于自然承接场景光影与转场")
+                    elif role == "first_anchor":
+                        descs.append(f"@图片{idx}为第1镜头的锚定画面，用于保持整体画风与场景一致")
+                    else:
+                        descs.append(f"@图片{idx}为参考画面")
+                parts.append("参考素材说明：" + "；".join(descs) + "。")
+            if has_audio:
+                if refs.audio_role == "music_only":
+                    parts.append(
+                        "@音频1为前序镜头的纯配乐参考：本镜头无台词、无旁白、无人声，仅延续@音频1的背景音乐风格、配器与氛围，严禁生成任何说话声或复述前序台词。"
+                    )
+                else:
+                    parts.append(
+                        "@音频1为前序镜头的音色与配乐参考：仅继承@音频1的旁白音色、说话风格与背景音乐基调，严禁复述或重复@音频1中的旧台词，严格只说本镜头指定的新台词。"
+                    )
+        else:
+            if has_first and has_last:
+                parts.append(
+                    "Keyframe control: start from the provided first frame and transition smoothly to the provided last frame while preserving subject identity, scene layout, and lighting."
+                )
+            elif has_first:
+                parts.append(
+                    "Keyframe control: begin directly from the provided first frame and animate the scene naturally while preserving subject appearance, wardrobe, objects, and visual style."
+                )
+            if has_images:
+                descs = []
+                for idx, role in enumerate(refs.image_roles, start=1):
+                    if role == "user_reference":
+                        descs.append(
+                            f"@Image{idx} is the user-provided reference image; strictly preserve its subject identity, key product/character details, and core visual style"
+                        )
+                    elif role == "user_anchor":
+                        descs.append(
+                            f"@Image{idx} is the user's original anchor image; strictly preserve its subject identity, key details, and rendering style throughout this shot"
+                        )
+                    elif role == "previous_tail":
+                        descs.append(
+                            f"@Image{idx} is the near-end frame of the immediately preceding shot for seamless lighting and motion transition"
+                        )
+                    elif role == "first_anchor":
+                        descs.append(
+                            f"@Image{idx} is the anchor frame from Shot 1 establishing overall visual consistency"
+                        )
+                    else:
+                        descs.append(f"@Image{idx} is a visual reference image")
+                parts.append("Reference media: " + "; ".join(descs) + ".")
+            if has_audio:
+                if refs.audio_role == "music_only":
+                    parts.append(
+                        "Audio 1 is a music and ambience reference from an earlier shot: "
+                        "this shot has NO spoken dialogue or narration; inherit ONLY Audio 1's background music style, "
+                        "instrumentation, and atmosphere, and do NOT generate any speech or narrator voice."
+                    )
+                else:
+                    parts.append(
+                        "Audio 1 is a voice and soundtrack reference from an earlier shot: "
+                        "inherit ONLY Audio 1's narrator voice timbre, pitch, pacing, and background music tone; "
+                        "do NOT repeat or replay the spoken words from Audio 1—speak strictly the new line specified for this shot."
+                    )
+        header = " ".join(parts)
+        return f"{header}\n\n{prompt}" if header else prompt
+
     if provider == "volcengine_seedance":
         if refs.image_roles == ("previous_tail",):
             parts.append(
@@ -856,11 +1002,17 @@ class ReferenceSession:
     def __init__(self, work_dir: str | Path):
         self.work_dir = Path(work_dir)
         self._anchor_cache: dict[str, str | None] = {}
+        self._user_image_uri_cache: dict[str, str] = {}
         self._audio_analysis_cache: dict[
             str, tuple[np.ndarray, float, list[tuple[float, float]] | None] | None
         ] = {}
         self._audio_cache: dict[tuple[str, float, str], tuple[Path, float] | None] = {}
         self.wan3_oss_cache: dict[tuple[str, str, str], str | None] = {}
+
+    def _user_image_uri(self, file_path: str, media_type: str = "") -> str:
+        if file_path not in self._user_image_uri_cache:
+            self._user_image_uri_cache[file_path] = image_file_to_data_uri(file_path, media_type)
+        return self._user_image_uri_cache[file_path]
 
     def _anchor_frame(self, clip_path: str) -> str | None:
         if clip_path not in self._anchor_cache:
@@ -1054,67 +1206,154 @@ class ReferenceSession:
         *,
         run_config,
         current_plan: Any = None,
+        serial_enabled: bool = True,
     ) -> ShotReferences | None:
-        if shot_position <= 0 or not completed_clips:
+        user_media = tuple(getattr(current_plan, "user_media", ()) or ())
+        can_use_serial = bool(serial_enabled and shot_position > 0 and completed_clips)
+        if not user_media and not can_use_serial:
             return None
         started = time.monotonic()
 
         source = getattr(run_config, "source", "")
         family = str(getattr(run_config, "model_family", "") or "").strip().lower()
+        exclusive = bool(
+            getattr(run_config, "keyframe_reference_exclusive", source == "wan3")
+        )
 
-        first_pos, first_path, first_plan = completed_clips[0]
-        prev_pos, prev_path, prev_plan = completed_clips[-1]
-        first_shot_num = getattr(first_plan, "index", first_pos + 1)
-        prev_shot_num = getattr(prev_plan, "index", prev_pos + 1)
+        def _encode_or_defer(item: Any) -> tuple[str | None, str | None]:
+            file_path = str(item.file_path)
+            size_bytes = int(getattr(item, "size_bytes", 0) or 0)
+            if size_bytes <= 0:
+                try:
+                    size_bytes = Path(file_path).stat().st_size
+                except OSError:
+                    size_bytes = 0
+            # Hybrid Wan3 transfer: <= 4MB inline Base64; > 4MB upload via temporary OSS.
+            if source == "wan3" and size_bytes > WAN3_INLINE_IMAGE_MAX_BYTES:
+                return None, file_path
+            return self._user_image_uri(file_path, getattr(item, "media_type", "")), file_path
+
+        first_frame_uri: str | None = None
+        first_frame_path: str | None = None
+        first_frame_ref_id: str | None = None
+        last_frame_uri: str | None = None
+        last_frame_path: str | None = None
+        last_frame_ref_id: str | None = None
 
         image_uris: list[str] = []
+        image_paths: list[str | None] = []
         image_roles: list[str] = []
+        image_ref_ids: list[str | None] = []
+
+        for item in user_media:
+            if item.role == "first_frame":
+                uri, path = _encode_or_defer(item)
+                first_frame_uri = uri
+                first_frame_path = path
+                first_frame_ref_id = item.ref_id
+            elif item.role == "last_frame":
+                uri, path = _encode_or_defer(item)
+                last_frame_uri = uri
+                last_frame_path = path
+                last_frame_ref_id = item.ref_id
+            elif item.role == "reference_image":
+                uri, path = _encode_or_defer(item)
+                image_uris.append(uri or "")
+                image_paths.append(path)
+                image_roles.append("user_anchor" if getattr(item, "is_anchor", False) else "user_reference")
+                image_ref_ids.append(item.ref_id)
+
+        # Multi-shot end-frame continuity: if shot > 1 specifies last_frame without first_frame,
+        # bridge seamlessly from the previous shot's tail frame as first_frame.
+        if (last_frame_uri or last_frame_path) and not (first_frame_uri or first_frame_path):
+            if shot_position > 0 and completed_clips:
+                prev_tail = extract_frame_data_uri(completed_clips[-1][1], mode="tail")
+                if prev_tail:
+                    first_frame_uri = prev_tail
+
+        has_keyframes = bool(first_frame_uri or first_frame_path or last_frame_uri or last_frame_path)
+        has_user_ref_images = bool(image_roles)
+
         anchor_shot: int | None = None
         tail_shot: int | None = None
-
-        if shot_position == 1:
-            tail_uri = extract_frame_data_uri(prev_path, mode="tail")
-            if tail_uri:
-                image_uris.append(tail_uri)
-                image_roles.append("previous_tail")
-                tail_shot = prev_shot_num
-        else:
-            anchor_uri = self._anchor_frame(first_path)
-            if anchor_uri:
-                image_uris.append(anchor_uri)
-                image_roles.append("first_anchor")
-                anchor_shot = first_shot_num
-            tail_uri = extract_frame_data_uri(prev_path, mode="tail")
-            if tail_uri:
-                image_uris.append(tail_uri)
-                image_roles.append("previous_tail")
-                tail_shot = prev_shot_num
-
         audio_path: str | None = None
         audio_data_uri: str | None = None
         audio_duration = 0.0
         audio_shot: int | None = None
         audio_role = ""
-        seedance_20_needs_visual = (
-            source == "volcengine_seedance"
-            and family.startswith("seedance-2.0")
-            and not image_uris
-        )
-        if getattr(run_config, "generate_audio", False) and not seedance_20_needs_visual:
-            min_seconds = PROVIDER_MIN_AUDIO_SECONDS.get(source, 2.0)
-            current_has_narration = (
-                True if current_plan is None else _has_spoken_narration(current_plan)
+
+        # Wan3 strictly separates keyframe family (first_frame/last_frame) from reference family
+        # (reference_image/reference_audio). Never mix serial references into a keyframe shot.
+        allow_reference_family = not (exclusive and has_keyframes)
+
+        if allow_reference_family and can_use_serial:
+            first_pos, first_path, first_plan = completed_clips[0]
+            prev_pos, prev_path, prev_plan = completed_clips[-1]
+            first_shot_num = getattr(first_plan, "index", first_pos + 1)
+            prev_shot_num = getattr(prev_plan, "index", prev_pos + 1)
+
+            if has_user_ref_images:
+                # Dual-anchor strategy: user's original image replaces Shot 1's extracted anchor;
+                # append only the previous shot's near-end frame for smooth lighting/motion continuity.
+                tail_uri = extract_frame_data_uri(prev_path, mode="tail")
+                if tail_uri:
+                    image_uris.append(tail_uri)
+                    image_paths.append(None)
+                    image_roles.append("previous_tail")
+                    image_ref_ids.append(None)
+                    tail_shot = prev_shot_num
+            elif shot_position == 1:
+                tail_uri = extract_frame_data_uri(prev_path, mode="tail")
+                if tail_uri:
+                    image_uris.append(tail_uri)
+                    image_paths.append(None)
+                    image_roles.append("previous_tail")
+                    image_ref_ids.append(None)
+                    tail_shot = prev_shot_num
+            else:
+                anchor_uri = self._anchor_frame(first_path)
+                if anchor_uri:
+                    image_uris.append(anchor_uri)
+                    image_paths.append(None)
+                    image_roles.append("first_anchor")
+                    image_ref_ids.append(None)
+                    anchor_shot = first_shot_num
+                tail_uri = extract_frame_data_uri(prev_path, mode="tail")
+                if tail_uri:
+                    image_uris.append(tail_uri)
+                    image_paths.append(None)
+                    image_roles.append("previous_tail")
+                    image_ref_ids.append(None)
+                    tail_shot = prev_shot_num
+
+            has_any_visual = bool(
+                first_frame_uri
+                or first_frame_path
+                or last_frame_uri
+                or last_frame_path
+                or any(image_uris)
+                or any(image_paths)
             )
-            selected = self._select_audio_reference(
-                completed_clips,
-                min_seconds=min_seconds,
-                current_has_narration=current_has_narration,
+            seedance_20_needs_visual = (
+                source == "volcengine_seedance"
+                and family.startswith("seedance-2.0")
+                and not has_any_visual
             )
-            if selected is not None:
-                extracted_path, audio_duration, audio_shot, audio_role = selected
-                audio_path = str(extracted_path)
-                if source == "volcengine_seedance":
-                    audio_data_uri = audio_file_to_data_uri(extracted_path)
+            if getattr(run_config, "generate_audio", False) and not seedance_20_needs_visual:
+                min_seconds = PROVIDER_MIN_AUDIO_SECONDS.get(source, 2.0)
+                current_has_narration = (
+                    True if current_plan is None else _has_spoken_narration(current_plan)
+                )
+                selected = self._select_audio_reference(
+                    completed_clips,
+                    min_seconds=min_seconds,
+                    current_has_narration=current_has_narration,
+                )
+                if selected is not None:
+                    extracted_path, audio_duration, audio_shot, audio_role = selected
+                    audio_path = str(extracted_path)
+                    if source == "volcengine_seedance":
+                        audio_data_uri = audio_file_to_data_uri(extracted_path)
 
         refs = ShotReferences(
             image_data_uris=tuple(image_uris),
@@ -1126,12 +1365,22 @@ class ReferenceSession:
             audio_role=audio_role,
             anchor_source_shot=anchor_shot,
             tail_source_shot=tail_shot,
+            first_frame_uri=first_frame_uri,
+            first_frame_path=first_frame_path,
+            first_frame_ref_id=first_frame_ref_id,
+            last_frame_uri=last_frame_uri,
+            last_frame_path=last_frame_path,
+            last_frame_ref_id=last_frame_ref_id,
+            image_paths=tuple(image_paths),
+            image_ref_ids=tuple(image_ref_ids),
         )
         logger.info(
-            "pipeline timing: stage=extracting_reference, shot={}, provider={}, images={}, has_audio={}, result={}, elapsed_s={:.3f}",
+            "pipeline timing: stage=extracting_reference, shot={}, provider={}, first_frame={}, last_frame={}, images={}, has_audio={}, result={}, elapsed_s={:.3f}",
             getattr(current_plan, "index", shot_position + 1),
             source,
-            len(image_uris),
+            bool(first_frame_uri or first_frame_path),
+            bool(last_frame_uri or last_frame_path),
+            len(image_roles),
             bool(audio_path or audio_data_uri),
             "ok" if refs.has_media else "empty",
             time.monotonic() - started,

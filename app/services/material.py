@@ -3193,29 +3193,36 @@ def _schedule_wan3(*, task_id, requests, video_aspect, material_directory,
             else:
                 _save_wan3_task_id(task_id, remote_id)
 
-    def _resolve_wan3_audio_url(audio_path, ref_session):
+    def _resolve_wan3_media_url(media_path, ref_session, *, required: bool = False, kind: str = "audio"):
         cache_key = (
-            audio_path,
+            media_path,
             getattr(run_config, "model", ""),
             getattr(run_config, "endpoint", ""),
         )
         if cache_key in ref_session.wan3_oss_cache:
-            return ref_session.wan3_oss_cache[cache_key]
+            cached_url = ref_session.wan3_oss_cache[cache_key]
+            if cached_url or not required:
+                return cached_url
         upload_started = time.monotonic()
+        stage_name = "ref_image_upload" if kind == "image" else "ref_audio_upload"
         try:
-            oss_url = wan3.upload_temporary_file(audio_path, run_config=run_config)
+            oss_url = wan3.upload_temporary_file(media_path, run_config=run_config)
             logger.info(
-                "pipeline timing: stage=ref_audio_upload, provider=wan3, result=ok, elapsed_s={:.3f}",
+                "pipeline timing: stage={}, provider=wan3, result=ok, elapsed_s={:.3f}",
+                stage_name,
                 time.monotonic() - upload_started,
             )
         except Exception as exc:
             logger.warning(
-                "pipeline timing: stage=ref_audio_upload, provider=wan3, result=failed, error={}, elapsed_s={:.3f}",
+                "pipeline timing: stage={}, provider=wan3, result=failed, error={}, elapsed_s={:.3f}",
+                stage_name,
                 type(exc).__name__,
                 time.monotonic() - upload_started,
             )
+            if required:
+                raise
             logger.warning(
-                f"Wan3 reference audio upload failed; continuing with visual references only: "
+                f"Wan3 reference {kind} upload failed; continuing with visual references only: "
                 f"{type(exc).__name__}: {exc}"
             )
             oss_url = None
@@ -3239,11 +3246,28 @@ def _schedule_wan3(*, task_id, requests, video_aspect, material_directory,
         effective_prompt = prompt
         media = []
         if refs is not None and refs.has_media:
-            for image_uri in refs.image_data_uris:
-                media.append({"type": "reference_image", "url": image_uri})
+            if refs.first_frame_uri or refs.first_frame_path:
+                first_url = refs.first_frame_uri or _resolve_wan3_media_url(
+                    refs.first_frame_path, ref_session, required=True, kind="image"
+                )
+                media.append({"type": "first_frame", "url": first_url})
+            if refs.last_frame_uri or refs.last_frame_path:
+                last_url = refs.last_frame_uri or _resolve_wan3_media_url(
+                    refs.last_frame_path, ref_session, required=True, kind="image"
+                )
+                media.append({"type": "last_frame", "url": last_url})
+            image_paths = refs.image_paths or (None,) * len(refs.image_data_uris)
+            for image_uri, image_path in zip(refs.image_data_uris, image_paths):
+                resolved_image = image_uri
+                if not resolved_image and image_path and ref_session is not None:
+                    resolved_image = _resolve_wan3_media_url(
+                        image_path, ref_session, required=True, kind="image"
+                    )
+                if resolved_image:
+                    media.append({"type": "reference_image", "url": resolved_image})
             audio_url = None
             if refs.audio_path and ref_session is not None:
-                audio_url = _resolve_wan3_audio_url(refs.audio_path, ref_session)
+                audio_url = _resolve_wan3_media_url(refs.audio_path, ref_session, required=False, kind="audio")
             if audio_url:
                 media.append({"type": "reference_audio", "url": audio_url})
             effective_prompt = storyboard_reference.augment_prompt_with_references(
@@ -3319,8 +3343,16 @@ def _schedule_generated_clips(*, task_id, requests, generate, provider_error, pr
         use_serial
         and storyboard_reference.should_prewarm_vad(checkpoint_config, len(requests))
     )
+    has_user_media = any(getattr(req[2], "user_media", ()) for req in requests)
+    needs_serial_order = use_serial or any(
+        idx > 0
+        and any(m.role == "last_frame" for m in getattr(req[2], "user_media", ()))
+        and not any(m.role == "first_frame" for m in getattr(req[2], "user_media", ()))
+        for idx, req in enumerate(requests)
+    )
+    use_references = use_serial or has_user_media
     ref_session = None
-    if use_serial:
+    if use_references:
         ref_root = (
             Path(utils.task_dir(task_id)) / "reference-media"
             if task_id
@@ -3345,13 +3377,13 @@ def _schedule_generated_clips(*, task_id, requests, generate, provider_error, pr
             if index in cached:
                 items = cached[index]
             else:
-                if use_serial and ref_session is not None:
+                if use_references and ref_session is not None:
                     completed_clips = [
                         (prior, results[prior][0][0], requests[prior][2])
                         for prior in range(index)
                         if results[prior]
-                    ]
-                    if index > 0 and completed_clips:
+                    ] if needs_serial_order else []
+                    if (use_serial and index > 0 and completed_clips) or getattr(plan, "user_media", ()):
                         generation_progress.extracting_reference(
                             getattr(checkpoint_config, "source", "") or ""
                         )
@@ -3360,6 +3392,7 @@ def _schedule_generated_clips(*, task_id, requests, generate, provider_error, pr
                         completed_clips,
                         run_config=checkpoint_config,
                         current_plan=plan,
+                        serial_enabled=use_serial,
                     )
                     # Trigger VAD prewarm only after a remote task ID is confirmed.
                     # Importing onnxruntime on Windows can hold the Python GIL for
@@ -3420,7 +3453,7 @@ def _schedule_generated_clips(*, task_id, requests, generate, provider_error, pr
 
     completed, total_duration, next_index = reused_count, 0.0, 0
     _report_wan3_count(on_clip_completed, completed, len(requests), provider_label)
-    workers = 1 if use_serial else min(concurrency, len(requests))
+    workers = 1 if needs_serial_order else min(concurrency, len(requests))
     with ThreadPoolExecutor(max_workers=workers,
                             thread_name_prefix=thread_name_prefix) as executor:
         pending = {}
@@ -3605,10 +3638,14 @@ def _download_storyboard_seedance(
                 on_submitted()
 
         effective_prompt = prompt
+        first_frame = None
+        last_frame = None
         ref_images = ()
         ref_audios = ()
         if refs is not None and refs.has_media:
-            ref_images = refs.image_data_uris
+            first_frame = refs.first_frame_uri
+            last_frame = refs.last_frame_uri
+            ref_images = tuple(uri for uri in refs.image_data_uris if uri)
             ref_audios = (refs.audio_data_uri,) if refs.audio_data_uri else ()
             effective_prompt = storyboard_reference.augment_prompt_with_references(
                 prompt,
@@ -3623,6 +3660,8 @@ def _download_storyboard_seedance(
             on_task_created=record_task,
             **({"before_submit": mark_submitting} if active_checkpoint else {}),
             stop_event=stop,
+            **({"first_frame": first_frame} if first_frame else {}),
+            **({"last_frame": last_frame} if last_frame else {}),
             **({"reference_images": ref_images} if ref_images else {}),
             **({"reference_audios": ref_audios} if ref_audios else {}),
         )
