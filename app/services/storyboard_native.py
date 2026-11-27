@@ -336,8 +336,17 @@ def run(task_id, params, storyboard, run_config, *, stop_at="video", explicit_cl
 
     diagnostics()
     generation_progress.stage("materials")
-    state.state.update_task(task_id, stage="materials", progress=40,
-                            clips_completed=0, clips_total=len(plans), storyboard_audio_mode="native")
+    pipeline = "native_subtitled" if needs_subtitles else "native"
+    state.state.update_task(
+        task_id,
+        stage="materials",
+        progress=40,
+        clips_completed=0,
+        clips_total=len(plans),
+        clips_reused=0,
+        storyboard_audio_mode="native",
+        pipeline=pipeline,
+    )
     try:
         clips = task.get_video_materials(task_id, params, prompts, 0, shot_plan=plans,
                                          video_run_config=audio_config)

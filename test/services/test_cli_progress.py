@@ -222,3 +222,197 @@ def test_short_storyboard_clip_is_not_counted_and_callback_errors_are_ignored(mo
                                          material_directory="", on_clip_completed=lambda *c: counts.append(c))
     assert counts == [(0, 1)]
     material._report_wan3_count(lambda *_a: (_ for _ in ()).throw(OSError("offline")), 1, 2)
+
+
+def test_progress_exports_extracting_reference_clips_reused_and_pipeline(tmp_path):
+    from app.services import generation_progress
+
+    state = MemoryState()
+    target = tmp_path / "progress.json"
+    state.update_task(
+        "task",
+        progress=45,
+        stage="materials",
+        clips_completed=1,
+        clips_total=2,
+        clips_reused=1,
+        pipeline="native_subtitled",
+    )
+    original_state = generation_progress.sm.state
+    generation_progress.sm.state = state
+    try:
+        with generation_progress.task_scope("task"):
+            generation_progress.extracting_reference("wan3")
+    finally:
+        generation_progress.sm.state = original_state
+
+    TaskProgress(target, "task", state)._write()
+    snapshot = json.loads(target.read_text())
+    assert snapshot["clips_reused"] == 1
+    assert snapshot["pipeline"] == "native_subtitled"
+    assert snapshot["generation_activity"] == {
+        "phase": "extracting_reference",
+        "provider": "wan3",
+    }
+
+    state.update_task("task", clips_reused=-1, pipeline="unknown")
+    TaskProgress(target, "task", state)._write()
+    sanitized = json.loads(target.read_text())
+    assert sanitized["clips_reused"] is None
+    assert sanitized["pipeline"] is None
+
+
+def test_serial_reused_clip_is_counted_upfront_without_double_counting(tmp_path, monkeypatch):
+    from app.services import checkpoint_materials, generation_progress, storyboard_reference
+
+    monkeypatch.setitem(material.config.app, "wan3_concurrency", 2)
+    monkeypatch.setattr(material.wan3, "validate_config", lambda: None)
+    monkeypatch.setattr(material.utils, "task_dir", lambda *_a: str(tmp_path))
+    monkeypatch.setattr(storyboard_reference, "should_use_serial_references", lambda *_a: True)
+    monkeypatch.setattr(
+        checkpoint_materials,
+        "prepare",
+        lambda *_a, **_k: {1: [("clip-2.mp4", 6.0, {}, "remote-2")]},
+    )
+    monkeypatch.setattr(checkpoint_materials, "completed", lambda *_a, **_k: None)
+    monkeypatch.setattr(material, "_persist_material_sources", lambda *_a: None)
+
+    generated_prompts = []
+
+    def fake_generate(**kwargs):
+        generated_prompts.append(kwargs["prompt"])
+        yield "clip-1.mp4", 6.0, {}, "remote-1"
+
+    monkeypatch.setattr(material, "_generate_wan3_materials", fake_generate)
+    counts, reused_reports = [], []
+    plans = [
+        SimpleNamespace(
+            index=1, prompt="first", request_seconds=6,
+            required_source_seconds=5, target_playback_seconds=5,
+        ),
+        SimpleNamespace(
+            index=2, prompt="second", request_seconds=6,
+            required_source_seconds=5, target_playback_seconds=5,
+        ),
+    ]
+    paths = material._download_storyboard_wan3(
+        task_id="local",
+        shot_plan=plans,
+        video_aspect="9:16",
+        material_directory="",
+        on_clip_completed=lambda done, total: counts.append((done, total)),
+        on_clips_reused=lambda reused: reused_reports.append(reused),
+    )
+    assert paths == ["clip-1.mp4", "clip-2.mp4"]
+    assert generated_prompts == ["first"]
+    assert reused_reports == [1]
+    assert counts == [(1, 2), (2, 2), (2, 2)]
+
+    phases = []
+    monkeypatch.setattr(
+        checkpoint_materials, "prepare", lambda *_a, **_k: {},
+    )
+    monkeypatch.setattr(
+        generation_progress,
+        "extracting_reference",
+        lambda provider="": phases.append(("extracting_reference", provider)),
+    )
+    monkeypatch.setattr(
+        storyboard_reference.ReferenceSession,
+        "build_for_shot",
+        lambda self, *_a, **_k: None,
+    )
+    material._download_storyboard_wan3(
+        task_id="local",
+        shot_plan=plans,
+        video_aspect="9:16",
+        material_directory="",
+        video_run_config=SimpleNamespace(
+            source="wan3",
+            model="wan2.6-t2v",
+            model_family="wan2.6",
+            min_duration=2,
+            max_duration=15,
+            concurrency=2,
+            generate_audio=True,
+            resolution="720P",
+            credential_fingerprint=lambda: "fp",
+            summary=lambda: {},
+        ),
+    )
+    assert phases == [("extracting_reference", "wan3")]
+
+
+def test_generation_progress_and_task_progress_track_phase_started_at(tmp_path, monkeypatch):
+    from app.services import generation_progress
+
+    state = MemoryState()
+    target = tmp_path / "progress.json"
+    reporter = TaskProgress(target, "task", state)
+    original_state = generation_progress.sm.state
+    generation_progress.sm.state = state
+    clock = [1700000000.0]
+    monkeypatch.setattr(generation_progress.time, "time", lambda: clock[0])
+
+    try:
+        with generation_progress.task_scope("task"):
+            state.update_task("task", stage="materials", progress=40, clips_completed=0, clips_total=2)
+            generation_progress.submitting("wan3")
+            reporter._write()
+            submitting_snap = json.loads(target.read_text())
+
+            clock[0] += 5.0
+            generation_progress.remote("wan3", "remote-1", "running")
+            reporter._write()
+            generating_first = json.loads(target.read_text())
+
+            # Polling in the same phase preserves phase_started_at.
+            clock[0] += 30.0
+            generation_progress.remote("wan3", "remote-1", "running")
+            reporter._write()
+            generating_second = json.loads(target.read_text())
+
+            # Transitioning to downloading resets phase_started_at.
+            clock[0] += 10.0
+            generation_progress.downloading(100, 1000)
+            reporter._write()
+            downloading_snap = json.loads(target.read_text())
+
+            # Moving to combine resets phase_started_at even when generation_activity becomes None.
+            clock[0] += 4.0
+            generation_progress.stage("rendering")
+            state.update_task("task", stage="combine", progress=50, clips_completed=2, clips_total=2)
+            reporter._write()
+            combine_snap = json.loads(target.read_text())
+    finally:
+        generation_progress.sm.state = original_state
+
+    assert submitting_snap["phase_started_at"] == "2023-11-14T22:13:20+00:00"
+    assert generating_first["phase_started_at"] == "2023-11-14T22:13:25+00:00"
+    assert generating_second["phase_started_at"] == generating_first["phase_started_at"]
+    assert downloading_snap["phase_started_at"] == "2023-11-14T22:14:05+00:00"
+    assert combine_snap["generation_activity"] is None
+    assert combine_snap["phase_started_at"] == "2023-11-14T22:14:09+00:00"
+
+
+def test_task_progress_retries_windows_permission_error_on_replace(tmp_path, monkeypatch):
+    state = MemoryState()
+    state.update_task("task", stage="materials", progress=45)
+    target = tmp_path / "progress.json"
+    reporter = TaskProgress(target, "task", state)
+    original_replace = Path.replace
+    attempts = 0
+
+    def flaky_replace(path, dest):
+        nonlocal attempts
+        if dest == target:
+            attempts += 1
+            if attempts < 3:
+                raise PermissionError("locked by reader")
+        return original_replace(path, dest)
+
+    monkeypatch.setattr(Path, "replace", flaky_replace)
+    reporter._write()
+    assert attempts == 3
+    assert json.loads(target.read_text())["percent"] == 45
+    assert not list(tmp_path.glob("*.tmp"))

@@ -33,11 +33,16 @@ class _Reporter:
             with self.lock:
                 now = time.time()
                 previous = self.activity.get("phase")
+                previous_phase_started = self.activity.get("phase_started_at")
                 if (phase == previous == "downloading"
                         and now - self.activity.get("updated_at", 0) < 1):
                     return
                 self.activity = {} if reset else dict(self.activity)
                 self.activity.setdefault("started_at", now)
+                if reset or previous != phase or previous_phase_started is None:
+                    self.activity["phase_started_at"] = now
+                else:
+                    self.activity["phase_started_at"] = previous_phase_started
                 self.activity.update(phase=phase, updated_at=now, **fields)
                 sm.state.patch_task(self.task_id, generation_activity=self.activity)
                 if previous != phase or now - self.last_log_at >= 30:
@@ -71,6 +76,13 @@ def submitting(provider):
     reporter = _current.get()
     if reporter:
         reporter.publish("submitting", reset=True, provider=provider)
+
+
+def extracting_reference(provider=""):
+    reporter = _current.get()
+    if reporter:
+        fields = {"provider": provider} if provider else {}
+        reporter.publish("extracting_reference", reset=True, **fields)
 
 
 def remote(provider, task_id, status="", *, retrying=False):

@@ -304,7 +304,8 @@ def _mark_task_failed(
         key: existing_task[key]
         for key in ("error_key", "error_params", "videos", "combined_videos",
                     "warnings", "failed_video_index", "stage", "clips_completed",
-                    "clips_total", "generation_activity", "generation_started_at",
+                    "clips_total", "clips_reused", "pipeline",
+                    "generation_activity", "generation_started_at",
                     "generation_submitted_at")
         if existing_task and key in existing_task
     }
@@ -887,6 +888,9 @@ def get_video_materials(
             "on_clip_completed": lambda done, total: _report_task_details(
                 task_id, clips_completed=done, clips_total=total,
             ),
+            "on_clips_reused": lambda reused: _report_task_details(
+                task_id, clips_reused=reused,
+            ),
         } if params.video_source == "wan3" else {}
         seedance_task_ids = []
 
@@ -911,6 +915,9 @@ def get_video_materials(
                 "on_task_created": record_seedance_task,
                 "on_clip_completed": lambda done, total: _report_task_details(
                     task_id, clips_completed=done, clips_total=total,
+                ),
+                "on_clips_reused": lambda reused: _report_task_details(
+                    task_id, clips_reused=reused,
                 ),
             }
         if video_run_config is not None:
@@ -1690,7 +1697,8 @@ def _run_pipeline(
     sm.state.update_task(
         task_id, state=const.TASK_STATE_PROCESSING, progress=5,
         stage="materials" if storyboard_audio_mode == "native" else "script",
-        clips_completed=None, clips_total=None,
+        clips_completed=None, clips_total=None, clips_reused=None,
+        pipeline=None if storyboard_audio_mode == "native" else "tts",
         failed_stage=None, error=None, error_key=None, error_params=None,
         videos=[], combined_videos=[], warnings=None, failed_video_index=None,
         generation_started_at=time.time(),

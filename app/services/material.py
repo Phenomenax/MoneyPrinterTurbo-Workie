@@ -2419,6 +2419,7 @@ def download_videos(
     on_task_created: Callable[[str], None] | None = None,
     shot_plan: list | None = None,
     on_clip_completed: Callable[[int, int], None] | None = None,
+    on_clips_reused: Callable[[int], None] | None = None,
     jalapeno_video_endpoint: volcengine_seedance.SeedanceEndpoint | None = None,
     codex_image_context=None,
     video_run_config=None,
@@ -2470,7 +2471,10 @@ def download_videos(
             material_directory=material_directory,
             on_task_created=on_task_created,
             progress_callback=progress_callback,
-            **({"on_clip_completed": on_clip_completed}
+            **({
+                "on_clip_completed": on_clip_completed,
+                "on_clips_reused": on_clips_reused,
+            }
                if source in {"wan3", "volcengine_seedance"} else {}),
             **run_options,
         )
@@ -3169,7 +3173,7 @@ def _report_wan3_count(callback, completed: int, total: int, label: str = "Wan3"
 def _schedule_wan3(*, task_id, requests, video_aspect, material_directory,
                    on_task_created, progress_callback, on_clip_completed,
                    required_duration=0, max_clip_duration=0, run_config=None,
-                   serial_references=False):
+                   serial_references=False, on_clips_reused=None):
     """A bounded sliding window shared by both Wan3 material entry points."""
     # Config/aspect and every prompt/duration must be validated before workers
     # can start a paid request. Entry points validate their mode-specific fields.
@@ -3264,7 +3268,7 @@ def _schedule_wan3(*, task_id, requests, video_aspect, material_directory,
         progress_callback=progress_callback, on_clip_completed=on_clip_completed,
         required_duration=required_duration, max_clip_duration=max_clip_duration,
         checkpoint_config=run_config, material_directory=material_directory,
-        serial_references=serial_references,
+        serial_references=serial_references, on_clips_reused=on_clips_reused,
     )
 
 
@@ -3288,7 +3292,7 @@ def _schedule_generated_clips(*, task_id, requests, generate, provider_error, pr
                               concurrency, thread_name_prefix, progress_callback,
                               on_clip_completed, required_duration=0, max_clip_duration=0,
                               checkpoint_config=None, material_directory="",
-                              serial_references=False):
+                              serial_references=False, on_clips_reused=None):
     """Bounded sliding window for paid per-clip providers; results keep input order.
 
     ``generate(prompt, seconds, plan, stop_event)`` submits one remote task and
@@ -3299,6 +3303,12 @@ def _schedule_generated_clips(*, task_id, requests, generate, provider_error, pr
     from app.services import storyboard_reference
 
     cached = checkpoint_materials.prepare(requests, checkpoint_config, material_directory)
+    reused_count = len(cached)
+    if on_clips_reused is not None:
+        try:
+            on_clips_reused(reused_count)
+        except Exception as exc:
+            logger.warning(f"{provider_label} reuse count callback failed: error={type(exc).__name__}")
     use_serial = bool(
         serial_references
         and storyboard_reference.should_use_serial_references(checkpoint_config, len(requests))
@@ -3335,6 +3345,10 @@ def _schedule_generated_clips(*, task_id, requests, generate, provider_error, pr
                         for prior in range(index)
                         if results[prior]
                     ]
+                    if index > 0 and completed_clips:
+                        generation_progress.extracting_reference(
+                            getattr(checkpoint_config, "source", "") or ""
+                        )
                     refs = ref_session.build_for_shot(
                         index,
                         completed_clips,
@@ -3375,8 +3389,8 @@ def _schedule_generated_clips(*, task_id, requests, generate, provider_error, pr
             fail(exc)
             raise exc
 
-    completed, total_duration, next_index = 0, 0.0, 0
-    _report_wan3_count(on_clip_completed, 0, len(requests), provider_label)
+    completed, total_duration, next_index = reused_count, 0.0, 0
+    _report_wan3_count(on_clip_completed, completed, len(requests), provider_label)
     workers = 1 if use_serial else min(concurrency, len(requests))
     with ThreadPoolExecutor(max_workers=workers,
                             thread_name_prefix=thread_name_prefix) as executor:
@@ -3418,7 +3432,8 @@ def _schedule_generated_clips(*, task_id, requests, generate, provider_error, pr
                     _persist_material_sources(task_id, [item[2] for result in results if result for item in result])
                 except Exception as exc:
                     fail(exc)
-                completed += 1
+                if index not in cached:
+                    completed += 1
                 total_duration += sum(min(max_clip_duration, item[1]) for item in items) if required_duration else 0
                 fraction = min(total_duration / required_duration, 1.0) if required_duration else completed / len(requests)
                 if progress_callback is not None:
@@ -3519,6 +3534,7 @@ def _download_storyboard_seedance(
     on_task_created: Callable[[str], None] | None = None,
     progress_callback: Callable[[float], None] | None = None,
     on_clip_completed: Callable[[int, int], None] | None = None,
+    on_clips_reused: Callable[[int], None] | None = None,
     video_run_config=None,
 ) -> List[str]:
     """Generate one Seedance clip per shot with the task's frozen gateway config."""
@@ -3662,7 +3678,7 @@ def _download_storyboard_seedance(
         concurrency=run_config.concurrency, thread_name_prefix="seedance-material",
         progress_callback=progress_callback, on_clip_completed=on_clip_completed,
         checkpoint_config=run_config, material_directory=material_directory,
-        serial_references=True,
+        serial_references=True, on_clips_reused=on_clips_reused,
     )
 
 
@@ -3675,6 +3691,7 @@ def _download_storyboard_wan3(
     on_task_created: Callable[[str], None] | None = None,
     progress_callback: Callable[[float], None] | None = None,
     on_clip_completed: Callable[[int, int], None] | None = None,
+    on_clips_reused: Callable[[int], None] | None = None,
     video_run_config=None,
 ) -> List[str]:
     """Generate one Wan3 clip per storyboard shot. Validate every request first."""
@@ -3693,7 +3710,7 @@ def _download_storyboard_wan3(
         video_aspect=video_aspect, material_directory=material_directory,
         on_task_created=on_task_created, progress_callback=progress_callback,
         on_clip_completed=on_clip_completed, run_config=video_run_config,
-        serial_references=True,
+        serial_references=True, on_clips_reused=on_clips_reused,
     )
 
 
