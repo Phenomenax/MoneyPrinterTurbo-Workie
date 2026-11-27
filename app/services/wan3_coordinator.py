@@ -128,8 +128,13 @@ class Slot:
         self.record = {}
 
     def save(self, phase: str, **fields):
+        previous = dict(self.record)
         self.record.update(phase=phase, **fields)
-        atomic_json(self.target, self.record)
+        try:
+            atomic_json(self.target, self.record)
+        except Exception:
+            self.record = previous
+            raise
 
     def complete(self):
         atomic_json(self.target, None)
@@ -139,7 +144,7 @@ class Slot:
         self.owner.close()
 
     @contextmanager
-    def submission(self, stop_event=None):
+    def submission(self, stop_event=None, before_submit=None):
         """Hold the shared lock only through POST, never during remote polling."""
         with file_lock(self.root / "submit.lock", stop_event):
             target = self.root / "submit.json"
@@ -150,6 +155,8 @@ class Slot:
             elif stop_event.wait(delay):
                 check_stopped(stop_event)
             check_stopped(stop_event)
+            if before_submit is not None:
+                before_submit()
             # Persist uncertainty BEFORE entering requests.post. A killed process
             # cannot turn a possibly accepted request into an empty slot.
             self.save("submitting")

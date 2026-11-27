@@ -3080,8 +3080,10 @@ def _generate_wan3_materials(
     video_aspect: VideoAspect,
     material_directory: str,
     on_task_created: Callable[[str], None] | None,
+    before_submit: Callable[[], None] | None = None,
     stop_event=None,
     run_config=None,
+    reference_media=None,
 ) -> Iterator[tuple[str, float, dict[str, Any], str]]:
     """Share submission, recovery IDs, download and media probing across callers."""
     def record_task(remote_task_id: str) -> None:
@@ -3095,14 +3097,17 @@ def _generate_wan3_materials(
         minimum_duration=request_seconds,
         video_aspect=video_aspect,
         on_task_created=record_task,
+        **({"before_submit": before_submit} if before_submit is not None else {}),
         stop_event=stop_event,
         **({"run_config": run_config} if run_config is not None else {}),
+        **({"reference_media": reference_media} if reference_media else {}),
     )
     if not items:
         raise wan3.Wan3Error("Wan3 returned no material for a visual prompt")
     for item in items:
         info = item.source_info if isinstance(item.source_info, dict) else {}
         remote_task_id = str(info.get("asset_id") or "").strip()
+        download_started = time.monotonic()
         saved_path = _save_generated_video_with_retry(
             item.url, material_directory, "wan3",
             **({"network_options": {
@@ -3110,21 +3115,44 @@ def _generate_wan3_materials(
                 "tls_verify": True if run_config.tls_verify is None else run_config.tls_verify,
             }} if run_config is not None else {}),
         )
+        download_elapsed = time.monotonic() - download_started
         if not saved_path:
+            logger.warning(
+                "pipeline timing: stage=download, provider=wan3, remote_id={}, result=failed, elapsed_s={:.3f}",
+                remote_task_id or "unknown",
+                download_elapsed,
+            )
             raise wan3.Wan3DownloadError(
                 f"Wan3 generated a paid video but download failed: id={remote_task_id or 'unknown'}",
                 task_id=remote_task_id,
             )
+        logger.info(
+            "pipeline timing: stage=download, provider=wan3, remote_id={}, result=ok, elapsed_s={:.3f}",
+            remote_task_id or "unknown",
+            download_elapsed,
+        )
+        verify_started = time.monotonic()
         try:
             duration = _get_downloaded_video_duration(
                 saved_path,
                 **({"audio": False} if getattr(run_config, "generate_audio", False) else {}),
             )
         except Exception as exc:
+            logger.warning(
+                "pipeline timing: stage=verify, provider=wan3, remote_id={}, result=failed, elapsed_s={:.3f}",
+                remote_task_id or "unknown",
+                time.monotonic() - verify_started,
+            )
             raise wan3.Wan3DownloadError(
                 f"Wan3 paid output duration could not be measured: id={remote_task_id or 'unknown'}",
                 task_id=remote_task_id,
             ) from exc
+        logger.info(
+            "pipeline timing: stage=verify, provider=wan3, remote_id={}, duration_s={:.3f}, result=ok, elapsed_s={:.3f}",
+            remote_task_id or "unknown",
+            duration,
+            time.monotonic() - verify_started,
+        )
         record = _material_source_record(item, saved_path)
         record["duration"] = duration
         yield saved_path, duration, record, remote_task_id
@@ -3140,7 +3168,8 @@ def _report_wan3_count(callback, completed: int, total: int, label: str = "Wan3"
 
 def _schedule_wan3(*, task_id, requests, video_aspect, material_directory,
                    on_task_created, progress_callback, on_clip_completed,
-                   required_duration=0, max_clip_duration=0, run_config=None):
+                   required_duration=0, max_clip_duration=0, run_config=None,
+                   serial_references=False):
     """A bounded sliding window shared by both Wan3 material entry points."""
     # Config/aspect and every prompt/duration must be validated before workers
     # can start a paid request. Entry points validate their mode-specific fields.
@@ -3160,17 +3189,72 @@ def _schedule_wan3(*, task_id, requests, video_aspect, material_directory,
             else:
                 _save_wan3_task_id(task_id, remote_id)
 
-    def generate(prompt, seconds, _plan, stop):
-        from app.services.checkpoint_materials import submitted
+    def _resolve_wan3_audio_url(audio_path, ref_session):
+        cache_key = (
+            audio_path,
+            getattr(run_config, "model", ""),
+            getattr(run_config, "endpoint", ""),
+        )
+        if cache_key in ref_session.wan3_oss_cache:
+            return ref_session.wan3_oss_cache[cache_key]
+        upload_started = time.monotonic()
+        try:
+            oss_url = wan3.upload_temporary_file(audio_path, run_config=run_config)
+            logger.info(
+                "pipeline timing: stage=ref_audio_upload, provider=wan3, result=ok, elapsed_s={:.3f}",
+                time.monotonic() - upload_started,
+            )
+        except Exception as exc:
+            logger.warning(
+                "pipeline timing: stage=ref_audio_upload, provider=wan3, result=failed, error={}, elapsed_s={:.3f}",
+                type(exc).__name__,
+                time.monotonic() - upload_started,
+            )
+            logger.warning(
+                f"Wan3 reference audio upload failed; continuing with visual references only: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            oss_url = None
+        ref_session.wan3_oss_cache[cache_key] = oss_url
+        return oss_url
+
+    def generate(prompt, seconds, _plan, stop, refs=None, ref_session=None):
+        from app.services.checkpoint_materials import begin, submitted
+        from app.services import storyboard_checkpoint
+        from app.services import storyboard_reference
+
+        def mark_submitting():
+            begin(_plan)
 
         def created(remote_id):
             submitted(_plan, remote_id)
             record_task(remote_id)
 
+        effective_prompt = prompt
+        media = []
+        if refs is not None and refs.has_media:
+            for image_uri in refs.image_data_uris:
+                media.append({"type": "reference_image", "url": image_uri})
+            audio_url = None
+            if refs.audio_path and ref_session is not None:
+                audio_url = _resolve_wan3_audio_url(refs.audio_path, ref_session)
+            if audio_url:
+                media.append({"type": "reference_audio", "url": audio_url})
+            effective_prompt = storyboard_reference.augment_prompt_with_references(
+                prompt,
+                refs,
+                provider="wan3",
+                include_audio=bool(audio_url),
+            )
+
+        active_checkpoint = storyboard_checkpoint.CURRENT.get() is not None
         return _generate_wan3_materials(
-            task_id=task_id, prompt=prompt, request_seconds=seconds,
+            task_id=task_id, prompt=effective_prompt, request_seconds=seconds,
             video_aspect=video_aspect, material_directory=material_directory,
-            on_task_created=created, stop_event=stop, run_config=run_config,
+            on_task_created=created,
+            before_submit=mark_submitting if (_plan is not None and active_checkpoint) else None,
+            stop_event=stop, run_config=run_config,
+            **({"reference_media": media} if media else {}),
         )
 
     return _schedule_generated_clips(
@@ -3180,13 +3264,31 @@ def _schedule_wan3(*, task_id, requests, video_aspect, material_directory,
         progress_callback=progress_callback, on_clip_completed=on_clip_completed,
         required_duration=required_duration, max_clip_duration=max_clip_duration,
         checkpoint_config=run_config, material_directory=material_directory,
+        serial_references=serial_references,
     )
+
+
+def _annotate_shot_error(exc: Exception, shot_index: int, provider_error) -> Exception:
+    prefix = f"storyboard shot {shot_index}: "
+    if str(exc).startswith(prefix):
+        return exc
+    if isinstance(exc, provider_error):
+        wrapped = type(exc)(f"{prefix}{exc}", task_id=exc.task_id)
+        wrapped.__cause__ = exc.__cause__
+        return wrapped
+    try:
+        wrapped = type(exc)(f"{prefix}{exc}")
+    except TypeError:
+        wrapped = RuntimeError(f"{prefix}{exc}")
+    wrapped.__cause__ = exc
+    return wrapped
 
 
 def _schedule_generated_clips(*, task_id, requests, generate, provider_error, provider_label,
                               concurrency, thread_name_prefix, progress_callback,
                               on_clip_completed, required_duration=0, max_clip_duration=0,
-                              checkpoint_config=None, material_directory=""):
+                              checkpoint_config=None, material_directory="",
+                              serial_references=False):
     """Bounded sliding window for paid per-clip providers; results keep input order.
 
     ``generate(prompt, seconds, plan, stop_event)`` submits one remote task and
@@ -3194,8 +3296,21 @@ def _schedule_generated_clips(*, task_id, requests, generate, provider_error, pr
     first failure stops new dispatches; in-flight workers finish and keep IDs.
     """
     from app.services import checkpoint_materials
+    from app.services import storyboard_reference
 
     cached = checkpoint_materials.prepare(requests, checkpoint_config, material_directory)
+    use_serial = bool(
+        serial_references
+        and storyboard_reference.should_use_serial_references(checkpoint_config, len(requests))
+    )
+    ref_session = None
+    if use_serial:
+        ref_root = (
+            Path(utils.task_dir(task_id)) / "reference-media"
+            if task_id
+            else Path(material_directory or utils.storage_dir("cache_videos")) / ".reference-media"
+        )
+        ref_session = storyboard_reference.ReferenceSession(ref_root)
     stop = threading.Event()
     error_lock = threading.Lock()
     errors = []
@@ -3214,8 +3329,21 @@ def _schedule_generated_clips(*, task_id, requests, generate, provider_error, pr
             if index in cached:
                 items = cached[index]
             else:
-                checkpoint_materials.begin(plan)
-                items = list(generate(prompt, seconds, plan, stop))
+                if use_serial and ref_session is not None:
+                    completed_clips = [
+                        (prior, results[prior][0][0], requests[prior][2])
+                        for prior in range(index)
+                        if results[prior]
+                    ]
+                    refs = ref_session.build_for_shot(
+                        index,
+                        completed_clips,
+                        run_config=checkpoint_config,
+                        current_plan=plan,
+                    )
+                    items = list(generate(prompt, seconds, plan, stop, refs, ref_session))
+                else:
+                    items = list(generate(prompt, seconds, plan, stop))
             if not items:
                 raise provider_error(f"{provider_label} returned no material for a visual prompt")
             if plan is not None:
@@ -3242,14 +3370,14 @@ def _schedule_generated_clips(*, task_id, requests, generate, provider_error, pr
             raise
         except Exception as exc:
             checkpoint_materials.failed(plan, exc)
-            if plan is not None and isinstance(exc, provider_error):
-                exc = type(exc)(f"storyboard shot {plan.index}: {exc}", task_id=exc.task_id)
+            if plan is not None:
+                exc = _annotate_shot_error(exc, plan.index, provider_error)
             fail(exc)
             raise exc
 
     completed, total_duration, next_index = 0, 0.0, 0
     _report_wan3_count(on_clip_completed, 0, len(requests), provider_label)
-    workers = min(concurrency, len(requests))
+    workers = 1 if use_serial else min(concurrency, len(requests))
     with ThreadPoolExecutor(max_workers=workers,
                             thread_name_prefix=thread_name_prefix) as executor:
         pending = {}
@@ -3262,6 +3390,12 @@ def _schedule_generated_clips(*, task_id, requests, generate, provider_error, pr
                 pending[executor.submit(copy_context().run, logging_utils.bind_log_scope(run), index)] = index
 
         fill_window()
+        if (
+            use_serial
+            and len(cached) < len(requests)
+            and storyboard_reference.should_prewarm_vad(checkpoint_config, len(requests))
+        ):
+            storyboard_reference.prewarm_vad_async(stop_event=stop)
         while pending:
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
             for future in done:
@@ -3406,13 +3540,18 @@ def _download_storyboard_seedance(
     endpoint = volcengine_seedance.endpoint_from_run_config(run_config)
     identity = run_config.credential_fingerprint()
 
-    def generate(prompt, seconds, plan, stop):
+    def generate(prompt, seconds, plan, stop, refs=None, _ref_session=None):
+        from app.services.checkpoint_materials import begin, submitted
+        from app.services import storyboard_checkpoint
+        from app.services import storyboard_reference
+
         shot = plan.index
+
+        def mark_submitting():
+            begin(plan)
 
         def record_task(remote_id):
             # The ledger is the recovery record: failing to write it stops dispatch.
-            from app.services.checkpoint_materials import submitted
-
             submitted(plan, remote_id)
             _update_seedance_ledger(
                 task_id, shot, shot=shot, endpoint=endpoint.tasks_url, model=endpoint.model,
@@ -3424,29 +3563,79 @@ def _download_storyboard_seedance(
                 except Exception as exc:
                     logger.warning(f"could not update Seedance task state: {type(exc).__name__}")
 
+        effective_prompt = prompt
+        ref_images = ()
+        ref_audios = ()
+        if refs is not None and refs.has_media:
+            ref_images = refs.image_data_uris
+            ref_audios = (refs.audio_data_uri,) if refs.audio_data_uri else ()
+            effective_prompt = storyboard_reference.augment_prompt_with_references(
+                prompt,
+                refs,
+                provider="volcengine_seedance",
+                include_audio=bool(ref_audios),
+            )
+
+        active_checkpoint = storyboard_checkpoint.CURRENT.get() is not None
         item = volcengine_seedance.generate_coordinated_clip(
-            prompt, seconds, aspect, endpoint=endpoint, identity=identity,
-            on_task_created=record_task, stop_event=stop,
+            effective_prompt, seconds, aspect, endpoint=endpoint, identity=identity,
+            on_task_created=record_task,
+            **({"before_submit": mark_submitting} if active_checkpoint else {}),
+            stop_event=stop,
+            **({"reference_images": ref_images} if ref_images else {}),
+            **({"reference_audios": ref_audios} if ref_audios else {}),
         )
         remote_id = str((item.source_info or {}).get("asset_id") or "").strip()
+        download_started = time.monotonic()
         saved_path = _save_generated_video_with_retry(
             item.url, material_directory, endpoint.provider_id,
             network_options={"proxies": endpoint.proxies, "tls_verify": endpoint.tls_verify},
         )
+        download_elapsed = time.monotonic() - download_started
         if not saved_path:
+            logger.warning(
+                "pipeline timing: stage=download, shot={}, provider={}, remote_id={}, result=failed, elapsed_s={:.3f}",
+                shot,
+                endpoint.provider_id,
+                remote_id or "unknown",
+                download_elapsed,
+            )
             raise volcengine_seedance.VolcEngineSeedanceDownloadError(
                 f"Seedance generated a paid video but download failed: id={remote_id or 'unknown'}",
                 task_id=remote_id,
             )
+        logger.info(
+            "pipeline timing: stage=download, shot={}, provider={}, remote_id={}, result=ok, elapsed_s={:.3f}",
+            shot,
+            endpoint.provider_id,
+            remote_id or "unknown",
+            download_elapsed,
+        )
+        verify_started = time.monotonic()
         try:
             duration, width, height = _measure_generated_video(
                 saved_path, **({"audio": False} if run_config.generate_audio else {}),
             )
         except Exception as exc:
+            logger.warning(
+                "pipeline timing: stage=verify, shot={}, provider={}, remote_id={}, result=failed, elapsed_s={:.3f}",
+                shot,
+                endpoint.provider_id,
+                remote_id or "unknown",
+                time.monotonic() - verify_started,
+            )
             raise volcengine_seedance.VolcEngineSeedanceDownloadError(
                 f"Seedance paid output could not be measured: id={remote_id or 'unknown'}",
                 task_id=remote_id,
             ) from exc
+        logger.info(
+            "pipeline timing: stage=verify, shot={}, provider={}, remote_id={}, duration_s={:.3f}, result=ok, elapsed_s={:.3f}",
+            shot,
+            endpoint.provider_id,
+            remote_id or "unknown",
+            duration,
+            time.monotonic() - verify_started,
+        )
         item.duration = duration
         item.source_info = {
             **(item.source_info or {}),
@@ -3473,6 +3662,7 @@ def _download_storyboard_seedance(
         concurrency=run_config.concurrency, thread_name_prefix="seedance-material",
         progress_callback=progress_callback, on_clip_completed=on_clip_completed,
         checkpoint_config=run_config, material_directory=material_directory,
+        serial_references=True,
     )
 
 
@@ -3503,6 +3693,7 @@ def _download_storyboard_wan3(
         video_aspect=video_aspect, material_directory=material_directory,
         on_task_created=on_task_created, progress_callback=progress_callback,
         on_clip_completed=on_clip_completed, run_config=video_run_config,
+        serial_references=True,
     )
 
 

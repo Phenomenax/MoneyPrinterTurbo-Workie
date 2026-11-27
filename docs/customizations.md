@@ -11,7 +11,7 @@
 | `app/models/schema.py`、`config.example.toml` | 默认素材源与配置 | 默认使用 Wan3，并提供其接入、时长、并发及本地 Whisper 默认配置 | 保留 `video_source = "wan3"`、Wan3 配置字段及 `[whisper]` 默认 `large-v3-turbo`/`auto`；接纳官方新增字段及枚举默认值修复；不要覆盖用户的 `config.toml` |
 | `cli.py` | Workie 执行入口 | 接入分镜、进度、环境选源、检查点及显式原生音频分发 | 保留 `--storyboard-audio-mode tts|native`，默认仍为 `tts`。native 只支持环境选源的完整分镜单任务，使用原生解析并在收费前拒绝替代声音、BGM、固定片段时长和变速参数，同时放行显式字幕与字体参数（默认开启后期字幕并使用内置默认字体，不读取 `config.ui` 旧配置）。保留原分镜、进度与检查点参数；原生分镜 Resolution 优先于供应商环境变量，仅作用于模型请求。宽高比仍为显式 CLI > 分镜 Aspect > `9:16`。环境配置不与 CLI 原生 batch 组合；恢复沿用原 task ID，重建必须明确标记；镜头修改仅凭冻结方案及其 SHA-256 启动新的原声检查点任务 |
 | `app/services/llm.py` | Wan3 画面提示词 | 为视频生成提供完整场景描述 | 保留 `generate_video_prompts` 接口及其顺序、数量要求；与官方库存搜索关键词生成分开维护 |
-| `app/services/material.py` | Wan3 与分镜素材接入 | 接入素材适配器、共享有界调度、远端任务记录、Seedance 分镜及镜头检查点 | 保留有序返回、共享调度与环境快照。native 下载后的时长探测只读视频，先保存素材检查点，再由独立原生路径检查音轨；不得把缺音轨转成可重新收费的生成失败，也不按配音时长拒绝较短原生素材。旧 TTS 校验不变。恢复先核对全部原提交，复用成功镜头；未知且无编号的提交不得重提 |
+| `app/services/material.py` | Wan3 与分镜素材接入 | 接入素材适配器、共享有界调度、远端任务记录、Seedance 分镜、原生串行参考连续性及镜头检查点 | 保留有序返回、共享调度与环境快照。native 多镜头在 Wan3 / Seedance 2.x 下默认串行生成并注入前序参考图与参考音频（可通过 `MPT_STORYBOARD_SERIAL_REFERENCE=0` 关闭），局部重做仍复用未改动镜头。native 下载后的时长探测只读视频，先保存素材检查点，再由独立原生路径检查音轨；不得把缺音轨转成可重新收费的生成失败，也不按配音时长拒绝较短原生素材。旧 TTS 校验与并发行为不变。恢复先核对全部原提交，复用成功镜头；未知且无编号的提交不得重提 |
 | `app/services/subtitle.py` | 本地 Whisper 字幕识别 | 支持 `large-v3-turbo`/`auto` 设备自适应、自动注册 `.venv` NVIDIA CUDA 12/cuDNN 9 运行库目录、本地离线模型探测与单次 `initial_prompt` 覆盖 | 保留上游 `create`/`correct`/`transcribe_audio_bytes` 行为与单例锁；`auto` 优先注册并检测可用 CUDA 12/cuDNN 9 运行库并支持异常回退 CPU `int8`，`local_files_only=True` 不触发隐式网络下载 |
 | `pyproject.toml`、`uv.lock` | CUDA 12 运行库依赖 | 在 Windows / Linux x86_64 环境下引入 `nvidia-cublas-cu12` 与 `nvidia-cudnn-cu12`（cuDNN 9），确保 `uv sync --frozen` 保留本地 Whisper GPU 加速依赖 | 保留 `faster-whisper` 对应的 CUDA 12 / cuDNN 9 平台条件依赖；同步上游依赖时重新锁版本并验证 `uv sync --frozen` |
 | `app/services/task.py` | 流水线编排 | 接入分镜计时、供应商任务 ID、阶段进度、检查点和原生模式分发 | `tts` 保留逐镜头配音及校准时间线，旧检查点身份不变。仅显式 native 分发到独立模块，跳过 TTS 和额外配乐，由原生模块执行逐镜头本地 Whisper 识别与 FFmpeg ASS 后期压制；使用素材、合成、字幕、渲染、完成进度及现有检查点。失败保留真实错误、镜头及远端任务 ID。官方生成上下文、分镜参数与 `video_run_config` 须一起传递，不把快照密钥写入状态 |
@@ -20,7 +20,7 @@
 | `docs/skill/mpt_agent.py` | Agent 执行协议 | 接入环境选源、分镜路径处理及机器可读反馈 | 标准调用不注入 Wan3；视频 Key、地址和模型只来自环境变量，完整分镜路径不写回 `config.toml`。保留旧配置补字段而不覆盖已有值；预检不得误索取完整分镜不需要的 LLM Key；能力检查包含配置模块 API 与 `--video-config-from-env`，不能只看版本号。保留任务 ID 匹配、当前运行结果校验、`MPT_FEEDBACK` 和脱敏；日志走 stderr；保留官方新增来源、凭据及计费确认逻辑 |
 | `docs/skill/SKILL.md` | Workie 调用约定 | 按环境变量选择视频供应商，按分镜执行并交付本次结果 | 保留相对 helper 命令、真实工作目录、长任务等待、逐镜头流程及失败恢复边界；不把 Wan3 写回默认来源，同步供应商说明时避免重复配置询问或盲目重提付费任务 |
 | `.gitignore` | 运行记录隔离 | 忽略 Wan3 与 Seedance 跨进程协调记录 | 保留 `/.agent-logs/wan3/` 和 `/.agent-logs/seedance-*/`；协调文件属于运行状态，不得提交到 Git，也不能在同步代码时顺手清理 |
-| `app/services/volcengine_seedance.py` | Seedance 分镜接入 | 接入任务配置快照、共享名额协调及原任务查询恢复 | 保留快照配置在提交、轮询及下载中的传递；恢复原 ID 只查询和取回结果，不执行新提交。保留独立协调命名空间，提交或远端状态不确定时不得释放名额或自动重提；兼容官方非分镜调用 |
+| `app/services/volcengine_seedance.py` | Seedance 分镜接入 | 接入任务配置快照、共享名额协调、多模态参考输入及原任务查询恢复 | 保留快照配置及可选 `reference_images`/`reference_audios` 在提交、轮询及下载中的传递；遇到 4xx 拒单直接报错中止，不静默降级重提。恢复原 ID 只查询和取回结果，不执行新提交。保留独立协调命名空间，提交或远端状态不确定时不得释放名额或自动重提；兼容官方非分镜调用 |
 | `.github/workflows/ci.yml`、`.github/workflows/docker-ghcr.yml`、`.github/workflows/security.yml` | 官方 CI/CD 删除 | 内部分支已移除这三份官方 workflow | 同步时检查上游修改或重新引入的 workflow，避免无意恢复已删除的自动执行流程 |
 
 ## 同步 upstream 时必须保证

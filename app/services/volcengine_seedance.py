@@ -2,7 +2,7 @@ import hashlib
 import math
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 from urllib.parse import quote, quote_plus
@@ -310,10 +310,31 @@ def _rendition_size(aspect: VideoAspect, resolution: str) -> tuple[int, int]:
     return long_edge, short_edge
 
 
-def _video_payload(term: str, duration: int, aspect: VideoAspect, endpoint=None) -> dict:
+def _video_payload(
+    term: str,
+    duration: int,
+    aspect: VideoAspect,
+    endpoint=None,
+    *,
+    reference_images: Sequence[str] = (),
+    reference_audios: Sequence[str] = (),
+) -> dict:
+    content: list[dict[str, Any]] = [{"type": "text", "text": term}]
+    for image_url in reference_images:
+        content.append({
+            "type": "image_url",
+            "image_url": {"url": image_url},
+            "role": "reference_image",
+        })
+    for audio_url in reference_audios:
+        content.append({
+            "type": "audio_url",
+            "audio_url": {"url": audio_url},
+            "role": "reference_audio",
+        })
     payload = {
         "model": endpoint.model if endpoint else _model_id(),
-        "content": [{"type": "text", "text": term}],
+        "content": content,
         "ratio": aspect.value,
         "duration": duration,
         "resolution": endpoint.resolution if endpoint else _resolution(),
@@ -504,7 +525,10 @@ def generate_coordinated_clip(
     endpoint: SeedanceEndpoint,
     identity: str,
     on_task_created: Callable[[str], None] | None = None,
+    before_submit: Callable[[], None] | None = None,
     stop_event=None,
+    reference_images: Sequence[str] = (),
+    reference_audios: Sequence[str] = (),
 ) -> MaterialInfo:
     """Generate one storyboard clip under the cross-process admission slots.
 
@@ -521,12 +545,20 @@ def generate_coordinated_clip(
             f"Seedance clip duration must be an integer from {endpoint.min_duration} "
             f"to {endpoint.max_duration} seconds"
         )
-    payload = _video_payload(term, duration, aspect, endpoint)
+    payload = _video_payload(
+        term,
+        duration,
+        aspect,
+        endpoint,
+        reference_images=reference_images,
+        reference_audios=reference_audios,
+    )
     headers = {
         "Authorization": f"Bearer {endpoint.api_key}",
         "Content-Type": "application/json",
     }
     namespace = f"{COORDINATION_NAMESPACE}-{_endpoint_namespace(endpoint.tasks_url)}"
+    slot_started = time.monotonic()
     try:
         slot = coordinator.acquire_slot(
             base_url=endpoint.tasks_url,
@@ -537,22 +569,44 @@ def generate_coordinated_clip(
             label="Seedance",
         )
     except coordinator.CoordinationError as exc:
+        logger.warning(
+            "pipeline timing: stage=slot_wait, provider={}, result=failed, elapsed_s={:.3f}",
+            endpoint.provider_id,
+            time.monotonic() - slot_started,
+        )
         raise VolcEngineSeedanceUnconfirmedTaskError(str(exc)) from exc
+    logger.info(
+        "pipeline timing: stage=slot_wait, provider={}, result=ok, elapsed_s={:.3f}",
+        endpoint.provider_id,
+        time.monotonic() - slot_started,
+    )
     try:
         logger.info(
             f"generating video with {endpoint.display_name}: "
             f"model={endpoint.model}, duration={duration}s"
         )
         generation_progress.submitting(endpoint.provider_id)
-        with slot.submission(stop_event):
+        submit_started = time.monotonic()
+        with slot.submission(stop_event, before_submit=before_submit):
             response = _post_submission(
                 endpoint.tasks_url, payload, headers, endpoint.api_key, endpoint,
             )
+        submit_elapsed = time.monotonic() - submit_started
         try:
             task_id = _submitted_task_id(response, endpoint.api_key, endpoint)
         except VolcEngineSeedanceUnconfirmedTaskError:
+            logger.warning(
+                "pipeline timing: stage=submit, provider={}, result=unconfirmed, elapsed_s={:.3f}",
+                endpoint.provider_id,
+                submit_elapsed,
+            )
             raise
         except VolcEngineSeedanceError:
+            logger.warning(
+                "pipeline timing: stage=submit, provider={}, result=rejected, elapsed_s={:.3f}",
+                endpoint.provider_id,
+                submit_elapsed,
+            )
             slot.complete()  # The gateway answered with an explicit refusal.
             raise
         try:
@@ -563,6 +617,12 @@ def generate_coordinated_clip(
                 task_id=task_id,
             ) from exc
         logger.info(f"{endpoint.display_name} task created: id={task_id}")
+        logger.info(
+            "pipeline timing: stage=submit, provider={}, remote_id={}, result=ok, elapsed_s={:.3f}",
+            endpoint.provider_id,
+            task_id,
+            submit_elapsed,
+        )
         if on_task_created is not None:
             try:
                 on_task_created(task_id)
@@ -644,7 +704,8 @@ def _wait_for_task(
     endpoint: SeedanceEndpoint | None = None,
     on_terminal: Callable[[], None] | None = None,
 ) -> dict[str, Any] | None:
-    deadline = time.monotonic() + (
+    wait_started = time.monotonic()
+    deadline = wait_started + (
         run_timeout if run_timeout is not None else _bounded_float(
             "volcengine_seedance_run_timeout",
             DEFAULT_RUN_TIMEOUT_SECONDS,
@@ -665,9 +726,34 @@ def _wait_for_task(
     provider = "" if endpoint is None else endpoint.provider_id
     generation_progress.remote(provider, task_id)
     consecutive_failures = 0
+    observed_state: str | None = None
+    state_started = wait_started
+    queue_elapsed = 0.0
+    generate_elapsed = 0.0
+
+    def _record_state_transition(next_state: str | None) -> None:
+        nonlocal observed_state, state_started, queue_elapsed, generate_elapsed
+        now = time.monotonic()
+        if observed_state in {"queued", "pending", "waiting", "created"}:
+            queue_elapsed += now - state_started
+        elif observed_state in {"running", "processing", "in_progress", "executing", "active"}:
+            generate_elapsed += now - state_started
+        observed_state = next_state
+        state_started = now
+
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            _record_state_transition(None)
+            logger.warning(
+                "pipeline timing: stage=cloud_wait, provider={}, remote_id={}, result=timeout, "
+                "queue_s={:.3f}, generate_s={:.3f}, elapsed_s={:.3f}",
+                provider or "volcengine_seedance",
+                task_id,
+                queue_elapsed,
+                generate_elapsed,
+                time.monotonic() - wait_started,
+            )
             raise VolcEngineSeedanceUnconfirmedTaskError(
                 "Seedance task is still running after the configured local wait "
                 f"timeout: id={task_id}",
@@ -753,12 +839,33 @@ def _wait_for_task(
 
         consecutive_failures = 0
         status = str(body.get("status") or "").strip().lower()
+        if status != observed_state:
+            _record_state_transition(status if status in ACTIVE_STATUSES else None)
         generation_progress.remote(provider, task_id, status)
         if (status == "succeeded" or status in TERMINAL_FAILURE_STATUSES) and on_terminal:
             on_terminal()
         if status == "succeeded":
+            logger.info(
+                "pipeline timing: stage=cloud_wait, provider={}, remote_id={}, result=succeeded, "
+                "queue_s={:.3f}, generate_s={:.3f}, elapsed_s={:.3f}",
+                provider or "volcengine_seedance",
+                task_id,
+                queue_elapsed,
+                generate_elapsed,
+                time.monotonic() - wait_started,
+            )
             return body
         if status in TERMINAL_FAILURE_STATUSES:
+            logger.warning(
+                "pipeline timing: stage=cloud_wait, provider={}, remote_id={}, result={}, "
+                "queue_s={:.3f}, generate_s={:.3f}, elapsed_s={:.3f}",
+                provider or "volcengine_seedance",
+                task_id,
+                status,
+                queue_elapsed,
+                generate_elapsed,
+                time.monotonic() - wait_started,
+            )
             raise VolcEngineSeedanceError(
                 "Seedance task did not produce a video: "
                 f"id={task_id}, status={status}, "

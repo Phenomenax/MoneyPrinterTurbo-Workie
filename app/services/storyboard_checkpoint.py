@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+import copy
 import hashlib
 import json
 import threading
@@ -201,11 +202,20 @@ class Checkpoint:
     def clip(self, index, *, persist=True, **changes):
         with self.guard:
             key = str(index)
+            existed = key in self.data["clips"]
+            previous = copy.deepcopy(self.data["clips"][key]) if existed else None
             entry = self.data["clips"].setdefault(key, {})
             if changes:
                 entry.update(changes)
                 if persist:
-                    self.save()
+                    try:
+                        self.save()
+                    except Exception:
+                        if existed:
+                            self.data["clips"][key] = previous
+                        else:
+                            self.data["clips"].pop(key, None)
+                        raise
             return dict(entry)
 
 

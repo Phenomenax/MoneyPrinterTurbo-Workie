@@ -5,7 +5,8 @@ from __future__ import annotations
 import math
 import os
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote, quote_plus, urlsplit
 
@@ -179,8 +180,10 @@ def generate_videos(
     video_aspect: VideoAspect = VideoAspect.portrait,
     *,
     on_task_created: Callable[[str], None] | None = None,
+    before_submit: Callable[[], None] | None = None,
     stop_event=None,
     run_config=None,
+    reference_media: Sequence[Mapping[str, str]] | None = None,
 ) -> list[MaterialInfo]:
     """Submit one clip (silent by default), save its ID, then poll the same task.
 
@@ -214,8 +217,13 @@ def generate_videos(
         "Content-Type": "application/json",
         "X-DashScope-Async": "enable",
     }
+    media_items = [dict(item) for item in (reference_media or ())]
+    if any(str(item.get("url") or "").startswith("oss://") for item in media_items):
+        headers["X-DashScope-OssResourceResolve"] = "enable"
     payload = video_payload(model, resolution, aspect, term, minimum_duration,
-                            bool(run_config is not None and run_config.generate_audio))
+                            bool(run_config is not None and run_config.generate_audio),
+                            media=media_items or None)
+    slot_started = time.monotonic()
     try:
         slot = coordinator.acquire_slot(
             base_url=base_url,
@@ -223,11 +231,22 @@ def generate_videos(
             stop_event=stop_event,
         )
     except coordinator.CoordinationError as exc:
+        logger.warning(
+            "pipeline timing: stage=slot_wait, provider=wan3, result=failed, elapsed_s={:.3f}",
+            time.monotonic() - slot_started,
+        )
         raise Wan3UnconfirmedTaskError(str(exc)) from exc
+    logger.info(
+        "pipeline timing: stage=slot_wait, provider=wan3, result=ok, elapsed_s={:.3f}",
+        time.monotonic() - slot_started,
+    )
     try:
         return _submit_and_wait(slot, payload, base_url, headers, api_key,
                                 minimum_duration, term, on_task_created, stop_event,
-                                run_config)
+                                run_config,
+                                **({
+                                    "before_submit": before_submit
+                                } if before_submit is not None else {}))
     finally:
         # Uncertainty and known running IDs stay on disk after the owner exits.
         try:
@@ -237,30 +256,158 @@ def generate_videos(
             slot.close()
 
 
-def video_payload(model, resolution, aspect, prompt, seconds, audio):
-    return {"model": model, "input": {"prompt": prompt},
+def video_payload(model, resolution, aspect, prompt, seconds, audio, *, media=None):
+    input_payload: dict[str, Any] = {"prompt": prompt}
+    if media:
+        input_payload["media"] = [dict(item) for item in media]
+    return {"model": model, "input": input_payload,
             "parameters": {"resolution": resolution, "ratio": aspect.value,
                            "duration": seconds, "audio": audio}}
 
 
-def _submit_and_wait(slot, payload, base_url, headers, api_key,
-                     minimum_duration, term, on_task_created, stop_event, run_config=None):
-    generation_progress.submitting("wan3")
+def upload_temporary_file(
+    file_path: str | Path,
+    *,
+    run_config=None,
+) -> str:
+    """Upload a local media file to Bailian temporary OSS storage and return its oss:// URL."""
+    target = Path(file_path)
+    if not target.is_file():
+        raise Wan3Error(f"Wan3 temporary upload file does not exist: {target.name}")
+    if run_config is None:
+        validate_config()
+        api_key, base_url = get_api_key(), _base_url()
+        model = _setting("wan3_model_name", DEFAULT_MODEL_NAME)
+    else:
+        api_key, base_url = run_config.api_key, run_config.endpoint
+        model = run_config.model
+
+    policy_headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
     try:
-        with slot.submission(stop_event):
+        policy_response = trace_http_call(
+            "GET",
+            requests.get,
+            f"{base_url}/api/v1/uploads",
+            headers=policy_headers,
+            params={"action": "getPolicy", "model": model},
+            proxies=_proxies(run_config),
+            verify=_tls_verify(run_config),
+            timeout=(30, 60),
+            allow_redirects=False,
+        )
+    except Exception as exc:
+        raise Wan3Error(
+            f"Wan3 upload policy request failed: error={type(exc).__name__}, "
+            f"detail={_redact(exc, api_key, run_config)}"
+        ) from exc
+
+    policy_status = _status_code(policy_response)
+    if not 200 <= policy_status < 300:
+        try:
+            error_body = policy_response.json()
+        except Exception:
+            error_body = {}
+        raise Wan3Error(
+            f"Wan3 upload policy rejected: HTTP {policy_status}, "
+            f"{_response_error(error_body, api_key, run_config)}"
+        )
+    try:
+        policy_data = (policy_response.json() or {}).get("data")
+    except Exception as exc:
+        raise Wan3Error("Wan3 upload policy returned unreadable JSON") from exc
+    if not isinstance(policy_data, dict):
+        raise Wan3Error("Wan3 upload policy response is missing data")
+
+    required_fields = (
+        "upload_host",
+        "upload_dir",
+        "oss_access_key_id",
+        "signature",
+        "policy",
+        "x_oss_object_acl",
+        "x_oss_forbid_overwrite",
+    )
+    missing = [field for field in required_fields if not str(policy_data.get(field) or "").strip()]
+    if missing:
+        raise Wan3Error(f"Wan3 upload policy is missing fields: {', '.join(missing)}")
+
+    upload_host = str(policy_data["upload_host"]).strip()
+    try:
+        parsed_host = urlsplit(upload_host)
+        valid_host = (
+            parsed_host.scheme in {"http", "https"}
+            and bool(parsed_host.hostname)
+            and parsed_host.username is None
+            and parsed_host.password is None
+        )
+    except ValueError:
+        valid_host = False
+    if not valid_host:
+        raise Wan3Error("Wan3 upload policy returned an invalid upload host")
+
+    file_name = target.name
+    upload_dir = str(policy_data["upload_dir"]).strip().strip("/")
+    object_key = f"{upload_dir}/{file_name}"
+    try:
+        with target.open("rb") as stream:
+            files = {
+                "OSSAccessKeyId": (None, str(policy_data["oss_access_key_id"])),
+                "Signature": (None, str(policy_data["signature"])),
+                "policy": (None, str(policy_data["policy"])),
+                "x-oss-object-acl": (None, str(policy_data["x_oss_object_acl"])),
+                "x-oss-forbid-overwrite": (None, str(policy_data["x_oss_forbid_overwrite"])),
+                "key": (None, object_key),
+                "success_action_status": (None, "200"),
+                "file": (file_name, stream),
+            }
+            upload_response = trace_http_call(
+                "POST",
+                requests.post,
+                upload_host,
+                files=files,
+                proxies=_proxies(run_config),
+                verify=_tls_verify(run_config),
+                timeout=(30, 120),
+                allow_redirects=False,
+            )
+    except Exception as exc:
+        raise Wan3Error(
+            f"Wan3 temporary file upload failed: error={type(exc).__name__}, "
+            f"detail={_redact(exc, api_key, run_config)}"
+        ) from exc
+
+    upload_status = _status_code(upload_response)
+    if not 200 <= upload_status < 300:
+        raise Wan3Error(f"Wan3 temporary file upload rejected: HTTP {upload_status}")
+    return f"oss://{object_key}"
+
+
+def _submit_and_wait(slot, payload, base_url, headers, api_key,
+                     minimum_duration, term, on_task_created, stop_event,
+                     run_config=None, before_submit=None):
+    generation_progress.submitting("wan3")
+    submit_started = time.monotonic()
+    with slot.submission(stop_event, before_submit=before_submit):
+        try:
             response = trace_http_call(
                 "POST", requests.post,
                 f"{base_url}/api/v1/services/aigc/video-generation/video-synthesis",
                 headers=headers, json=payload, proxies=_proxies(run_config),
                 verify=_tls_verify(run_config), timeout=(30, 60), allow_redirects=False,
             )
-    except coordinator.SubmissionStopped:
-        raise
-    except Exception as exc:
-        raise Wan3UnconfirmedTaskError(
-            "Wan3 submission returned no response; a paid task may exist remotely: "
-            f"error={type(exc).__name__}, detail={_redact(exc, api_key, run_config)}"
-        ) from exc
+        except Exception as exc:
+            logger.warning(
+                "pipeline timing: stage=submit, provider=wan3, result=failed, elapsed_s={:.3f}",
+                time.monotonic() - submit_started,
+            )
+            raise Wan3UnconfirmedTaskError(
+                "Wan3 submission returned no response; a paid task may exist remotely: "
+                f"error={type(exc).__name__}, detail={_redact(exc, api_key, run_config)}"
+            ) from exc
+    submit_elapsed = time.monotonic() - submit_started
 
     status = _status_code(response)
     if 300 <= status < 400 or status >= 500 or status == 0:
@@ -292,6 +439,11 @@ def _submit_and_wait(slot, payload, base_url, headers, api_key,
             f"Wan3 coordination record could not be saved: id={task_id}", task_id=task_id,
         ) from exc
     logger.info(f"Wan3 video task created: id={task_id}")
+    logger.info(
+        "pipeline timing: stage=submit, provider=wan3, remote_id={}, result=ok, elapsed_s={:.3f}",
+        task_id,
+        submit_elapsed,
+    )
     if on_task_created is not None:
         try:
             on_task_created(task_id)
@@ -371,13 +523,38 @@ def _wait_for_task(*, task_id: str, base_url: str, headers: dict[str, str], api_
         interval = run_config.poll_interval if run_config.poll_interval is not None else DEFAULT_POLL_INTERVAL_SECONDS
     else:
         interval = _bounded_float("wan3_poll_interval", DEFAULT_POLL_INTERVAL_SECONDS, 0.5, 60.0)
-    deadline = time.monotonic() + run_timeout
+    wait_started = time.monotonic()
+    deadline = wait_started + run_timeout
     task_url = f"{base_url}/api/v1/tasks/{quote(task_id, safe='')}"
     failures = 0
+    observed_state: str | None = None
+    state_started = wait_started
+    queue_elapsed = 0.0
+    generate_elapsed = 0.0
+
+    def _record_state_transition(next_state: str | None) -> None:
+        nonlocal observed_state, state_started, queue_elapsed, generate_elapsed
+        now = time.monotonic()
+        if observed_state == "PENDING":
+            queue_elapsed += now - state_started
+        elif observed_state == "RUNNING":
+            generate_elapsed += now - state_started
+        observed_state = next_state
+        state_started = now
+
     generation_progress.remote("wan3", task_id)
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            _record_state_transition(None)
+            logger.warning(
+                "pipeline timing: stage=cloud_wait, provider=wan3, remote_id={}, result=timeout, "
+                "queue_s={:.3f}, generate_s={:.3f}, elapsed_s={:.3f}",
+                task_id,
+                queue_elapsed,
+                generate_elapsed,
+                time.monotonic() - wait_started,
+            )
             raise Wan3UnconfirmedTaskError(f"Wan3 local wait timed out; remote task may still be running: id={task_id}", task_id=task_id)
         phase_timeout = max(min(remaining / 2.0, 30.0), 0.001)
         try:
@@ -413,12 +590,31 @@ def _wait_for_task(*, task_id: str, base_url: str, headers: dict[str, str], api_
             continue
         failures = 0
         status = str(output.get("task_status") or "").strip().upper()
+        if status != observed_state:
+            _record_state_transition(status if status in {"PENDING", "RUNNING"} else None)
         generation_progress.remote("wan3", task_id, status)
         if status in coordinator.TERMINAL_STATES and on_terminal is not None:
             on_terminal()
         if status == "SUCCEEDED":
+            logger.info(
+                "pipeline timing: stage=cloud_wait, provider=wan3, remote_id={}, result=succeeded, "
+                "queue_s={:.3f}, generate_s={:.3f}, elapsed_s={:.3f}",
+                task_id,
+                queue_elapsed,
+                generate_elapsed,
+                time.monotonic() - wait_started,
+            )
             return body
         if status in {"FAILED", "CANCELED", "CANCELLED"}:
+            logger.warning(
+                "pipeline timing: stage=cloud_wait, provider=wan3, remote_id={}, result={}, "
+                "queue_s={:.3f}, generate_s={:.3f}, elapsed_s={:.3f}",
+                task_id,
+                status.lower(),
+                queue_elapsed,
+                generate_elapsed,
+                time.monotonic() - wait_started,
+            )
             raise Wan3Error(f"Wan3 task failed: id={task_id}, status={status}, {_response_error(body, api_key, run_config)}", task_id=task_id)
         if status not in {"PENDING", "RUNNING"}:
             raise Wan3UnconfirmedTaskError(f"Wan3 returned an unknown task status: id={task_id}, status={status!r}", task_id=task_id)
