@@ -265,6 +265,8 @@ def transcribe_audio(
     word_timestamps: bool = True,
     vad_filter: bool = True,
     vad_parameters: dict | None = None,
+    condition_on_previous_text: bool | None = None,
+    hallucination_silence_threshold: float | None = None,
     local_files_only: bool = False,
 ):
     if WhisperModel is None:
@@ -282,6 +284,10 @@ def transcribe_audio(
     }
     if effective_prompt:
         kwargs["initial_prompt"] = effective_prompt
+    if condition_on_previous_text is not None:
+        kwargs["condition_on_previous_text"] = condition_on_previous_text
+    if hallucination_silence_threshold is not None:
+        kwargs["hallucination_silence_threshold"] = hallucination_silence_threshold
     try:
         active_model = model
         segments, info = active_model.transcribe(audio_file, **kwargs)

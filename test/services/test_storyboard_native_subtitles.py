@@ -60,6 +60,10 @@ def isolated(tmp_path, monkeypatch):
         "get",
         Mock(side_effect=AssertionError("unexpected network request")),
     )
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        Mock(side_effect=AssertionError("unexpected Hugging Face download")),
+    )
 
 
 def make_run_config(**overrides):
@@ -215,6 +219,11 @@ def test_preflight_blocks_missing_whisper_model_before_any_paid_call(tmp_path, m
     board_file.write_text(SPOKEN_BOARD, encoding="utf-8")
     board = parse_native_storyboard(board_file)
     monkeypatch.setattr(subtitle_service, "find_local_model_path", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        native_sub,
+        "download_whisper_model",
+        Mock(side_effect=RuntimeError("network unreachable")),
+    )
     paid = Mock(side_effect=AssertionError("paid generation should not run when whisper model is missing"))
     monkeypatch.setattr(material, "_generate_wan3_materials", paid)
 
@@ -228,7 +237,84 @@ def test_preflight_blocks_missing_whisper_model_before_any_paid_call(tmp_path, m
     assert result["state"] == task.const.TASK_STATE_FAILED
     assert result["failed_stage"] == "preflight"
     assert "whisper-large-v3-turbo" in result["error"]
+    assert "network unreachable" in result["error"]
     paid.assert_not_called()
+
+
+def test_preflight_auto_downloads_missing_whisper_model_with_mirror_fallback(
+    tmp_path, monkeypatch
+):
+    import huggingface_hub
+
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.delenv("HF_HUB_DISABLE_XET", raising=False)
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_DISABLE_XET", False)
+    monkeypatch.setattr(subtitle_service, "model_size", "large-v3-turbo")
+    monkeypatch.setattr(subtitle_service, "find_local_model_path", lambda *_a, **_kw: None)
+    calls = []
+    xet_disabled_during_calls = []
+
+    def fake_snapshot_download(repo_id, **kwargs):
+        calls.append((repo_id, kwargs))
+        xet_disabled_during_calls.append(huggingface_hub.constants.HF_HUB_DISABLE_XET)
+        if "endpoint" not in kwargs:
+            raise ConnectionError("huggingface.co unreachable")
+        target = Path(kwargs["local_dir"])
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "model.bin").write_bytes(b"ct2-weights")
+        return str(target)
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fake_snapshot_download)
+
+    resolved = native_sub.ensure_native_whisper_ready(
+        params=VideoParams(video_subject="coffee", video_aspect="9:16"),
+        plans=[SimpleNamespace(narration="旁白测试")],
+    )
+    expected_dir = tmp_path / "models" / "whisper-large-v3-turbo"
+    assert Path(resolved) == expected_dir
+    assert (expected_dir / "model.bin").is_file()
+    assert len(calls) == 2
+    assert calls[0][0] == "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
+    assert "endpoint" not in calls[0][1]
+    assert "model.bin" in calls[0][1]["allow_patterns"]
+    assert calls[1][1]["endpoint"] == "https://hf-mirror.com"
+    assert xet_disabled_during_calls == [True, True]
+    assert huggingface_hub.constants.HF_HUB_DISABLE_XET is False
+
+
+def test_download_whisper_model_respects_hf_endpoint_offline_and_model_bin(
+    tmp_path, monkeypatch
+):
+    target_dir = tmp_path / "models" / "whisper-large-v3-turbo"
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    with pytest.raises(RuntimeError, match="HF_HUB_OFFLINE"):
+        native_sub.download_whisper_model("large-v3-turbo", target_dir)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+
+    endpoints_seen = []
+
+    def fake_custom_fail(repo_id, **kwargs):
+        endpoints_seen.append(kwargs.get("endpoint"))
+        raise ConnectionError("custom mirror down")
+
+    monkeypatch.setenv("HF_ENDPOINT", "https://mirror.internal")
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fake_custom_fail)
+    with pytest.raises(ConnectionError, match="custom mirror down"):
+        native_sub.download_whisper_model("large-v3-turbo", target_dir)
+    assert endpoints_seen == ["https://mirror.internal"]
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+
+    def fake_wrong_format(repo_id, **kwargs):
+        target = Path(kwargs["local_dir"])
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "model.safetensors").write_bytes(b"safetensors")
+        return str(target)
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fake_wrong_format)
+    with pytest.raises(RuntimeError, match="model.bin"):
+        native_sub.download_whisper_model("large-v3-turbo", target_dir)
 
 
 def test_wrap_subtitle_text_and_ass_generation():
@@ -297,6 +383,9 @@ def test_generate_native_subtitles_skips_silent_shots_clamps_and_preserves_recog
         assert kwargs["local_files_only"] is True
         assert kwargs["vad_filter"] is True
         assert kwargs["word_timestamps"] is True
+        assert kwargs["beam_size"] == 2
+        assert kwargs["condition_on_previous_text"] is False
+        assert kwargs["hallucination_silence_threshold"] == 1.5
         prompts_seen.append(kwargs["initial_prompt"])
         if len(prompts_seen) == 1:
             words = [
@@ -327,6 +416,67 @@ def test_generate_native_subtitles_skips_silent_shots_clamps_and_preserves_recog
     assert cues[0].end <= shot1_end + 1e-3
     assert cues[1].end <= shot1_end + 1e-3
     assert shot3_start - 1e-3 <= cues[2].start < cues[2].end <= shot3_end + 1e-3
+
+
+def test_resolve_burn_threads_adapts_across_machine_sizes(monkeypatch):
+    monkeypatch.setattr(native_sub.os, "cpu_count", lambda: 2)
+    assert native_sub._resolve_burn_threads(2) == 2
+    assert native_sub._resolve_burn_threads(0) == 2
+
+    monkeypatch.setattr(native_sub.os, "cpu_count", lambda: 4)
+    assert native_sub._resolve_burn_threads(2) == 4
+    assert native_sub._resolve_burn_threads(0) == 4
+
+    monkeypatch.setattr(native_sub.os, "cpu_count", lambda: 24)
+    assert native_sub._resolve_burn_threads(2) == 8
+    assert native_sub._resolve_burn_threads(0) == 8
+    assert native_sub._resolve_burn_threads(12) == 12
+    assert native_sub._resolve_burn_threads(64) == 24
+
+
+def test_burn_native_subtitles_falls_back_from_hw_codec_to_libx264(
+    tmp_path, monkeypatch
+):
+    from app.services import video
+
+    clip = make_clip(tmp_path / "clean.mp4", 0.5, frequency=440)
+    srt = tmp_path / "subtitle.srt"
+    srt.write_text("1\n00:00:00,050 --> 00:00:00,450\n测试字幕\n", encoding="utf-8")
+    output = tmp_path / "final.mp4"
+
+    monkeypatch.setattr(VideoAspect, "to_resolution", lambda self: (360, 640))
+    monkeypatch.setattr(video, "_get_effective_video_codec", lambda: "h264_nvenc")
+    disabled = []
+    monkeypatch.setattr(
+        video,
+        "_disable_runtime_video_codec",
+        lambda codec, reason: disabled.append((codec, reason)),
+    )
+
+    real_run = subprocess.run
+    commands_seen = []
+
+    def fake_run(command, **kwargs):
+        commands_seen.append(list(command))
+        if "h264_nvenc" in command:
+            return SimpleNamespace(returncode=1, stderr="nvenc unavailable")
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(native_sub.subprocess, "run", fake_run)
+    result = native_sub.burn_native_subtitles(
+        clip,
+        srt,
+        output,
+        params=VideoParams(video_subject="hw-fallback", video_aspect="9:16"),
+        aspect="9:16",
+        threads=2,
+    )
+    assert Path(result["videos"][0]).is_file()
+    assert len(commands_seen) == 2
+    assert "h264_nvenc" in commands_seen[0]
+    assert "libx264" in commands_seen[1]
+    assert "veryfast" in commands_seen[1]
+    assert disabled == [("h264_nvenc", "nvenc unavailable")]
 
 
 def test_end_to_end_offline_render_burn_in_and_no_subtitle_flag(tmp_path, monkeypatch):
@@ -553,3 +703,181 @@ def test_single_shot_revision_reuses_clean_clips_and_rebuilds_subtitled_video(tm
     assert child_manifest["shots"][0]["sha256"] == parent_manifest["shots"][0]["sha256"]
     assert child_manifest["shots"][1]["sha256"] == parent_manifest["shots"][1]["sha256"]
     assert child_manifest["shots"][2]["sha256"] != parent_manifest["shots"][2]["sha256"]
+
+
+def test_segments_to_cues_filters_trailing_hallucination_and_sfx():
+    narration = "单吃像配角，配着喝又总想拿。酸是喝明白了，香还得进修。哪一项你最想替它翻案？"
+    real_words = [
+        SimpleNamespace(start=11.76, end=12.92, word="单吃像配角，"),
+        SimpleNamespace(start=13.26, end=14.66, word="配着喝又总想拿，"),
+        SimpleNamespace(start=15.10, end=16.18, word="酸是喝明白了，"),
+        SimpleNamespace(start=16.32, end=17.34, word="香还得进修。"),
+        SimpleNamespace(start=17.54, end=19.46, word="哪一项你最想替它翻案，"),
+    ]
+    hallucination_words = [
+        SimpleNamespace(start=19.46, end=19.46, word="请"),
+        SimpleNamespace(start=19.46, end=19.46, word="不"),
+        SimpleNamespace(start=19.46, end=19.46, word="吝"),
+        SimpleNamespace(start=19.46, end=19.52, word="点"),
+        SimpleNamespace(start=19.52, end=19.66, word="赞"),
+        SimpleNamespace(start=19.66, end=19.96, word=" 订"),
+        SimpleNamespace(start=19.96, end=19.96, word="阅"),
+        SimpleNamespace(start=19.96, end=19.96, word=" 转"),
+        SimpleNamespace(start=19.96, end=19.96, word="发"),
+        SimpleNamespace(start=19.96, end=19.96, word=" 打"),
+        SimpleNamespace(start=19.96, end=19.96, word="赏"),
+        SimpleNamespace(start=19.96, end=19.96, word="支持"),
+        SimpleNamespace(start=19.96, end=19.96, word="明镜与点点栏目"),
+    ]
+    segments = [
+        SimpleNamespace(
+            start=11.76,
+            end=19.46,
+            text="单吃像配角，配着喝又总想拿，酸是喝明白了，香还得进修。哪一项你最想替它翻案，",
+            words=real_words,
+        ),
+        SimpleNamespace(
+            start=19.46,
+            end=19.96,
+            text="请不吝点赞 订阅 转发 打赏支持明镜与点点栏目",
+            words=hallucination_words,
+        ),
+    ]
+
+    sentence_cues = native_sub.segments_to_cues(
+        segments,
+        shot_start=25.033,
+        shot_end=45.100,
+        narration=narration,
+    )
+    assert [cue.text for cue in sentence_cues] == [
+        "单吃像配角",
+        "配着喝又总想拿",
+        "酸是喝明白了",
+        "香还得进修",
+        "哪一项你最想替它翻案",
+    ]
+
+    word_cues = native_sub.segments_to_cues(
+        segments,
+        shot_start=25.033,
+        shot_end=45.100,
+        word_level=True,
+        narration=narration,
+    )
+    assert all("明镜" not in cue.text and "点赞" not in cue.text for cue in word_cues)
+    assert len(word_cues) == len(real_words)
+
+    # Collapsed-timestamp hallucination is also dropped without narration context.
+    no_narration_cues = native_sub.segments_to_cues(
+        [segments[1]],
+        shot_start=0.0,
+        shot_end=20.0,
+        narration=None,
+    )
+    assert no_narration_cues == []
+
+
+def test_segments_to_cues_filters_off_script_sfx_and_novel_tail_but_keeps_scripted_outro():
+    shot1_narration = "北京美食从夯到拉，先说好，这张嘴只代表我。"
+    shot1_segments = [
+        SimpleNamespace(
+            start=0.78,
+            end=4.40,
+            text="北京美食从夯到拉，先说好，这张嘴只代表我。",
+            words=[
+                SimpleNamespace(start=0.78, end=2.32, word="北京美食从夯到拉，"),
+                SimpleNamespace(start=2.44, end=3.00, word="先说好，"),
+                SimpleNamespace(start=3.12, end=4.40, word="这张嘴只代表我。"),
+            ],
+        ),
+        SimpleNamespace(
+            start=24.18,
+            end=24.50,
+            text="咚\ufffd",
+            words=[SimpleNamespace(start=24.18, end=24.50, word="咚")],
+        ),
+    ]
+    cues = native_sub.segments_to_cues(
+        shot1_segments,
+        shot_start=0.0,
+        shot_end=25.03,
+        narration=shot1_narration,
+    )
+    assert [cue.text for cue in cues] == ["北京美食从夯到拉", "先说好", "这张嘴只代表我"]
+
+    # Novel off-script hallucination glued after punctuation in the same segment.
+    glued_segment = [
+        SimpleNamespace(
+            start=0.5,
+            end=4.5,
+            text="北京美食从夯到拉，关注主播不迷路下期更精彩。",
+            words=[
+                SimpleNamespace(start=0.5, end=2.0, word="北京美食从夯到拉，"),
+                SimpleNamespace(start=2.5, end=4.5, word="关注主播不迷路下期更精彩。"),
+            ],
+        )
+    ]
+    glued_cues = native_sub.segments_to_cues(
+        glued_segment,
+        shot_start=0.0,
+        shot_end=5.0,
+        narration="北京美食从夯到拉。",
+    )
+    assert [cue.text for cue in glued_cues] == ["北京美食从夯到拉"]
+
+    # Scripted outro phrases that match narration must never be dropped.
+    scripted_outro_segments = [
+        SimpleNamespace(
+            start=0.2,
+            end=2.0,
+            text="感谢观看，欢迎订阅。",
+            words=[
+                SimpleNamespace(start=0.2, end=1.0, word="感谢观看，"),
+                SimpleNamespace(start=1.1, end=2.0, word="欢迎订阅。"),
+            ],
+        )
+    ]
+    outro_cues = native_sub.segments_to_cues(
+        scripted_outro_segments,
+        shot_start=0.0,
+        shot_end=3.0,
+        narration="感谢观看，欢迎订阅！",
+    )
+    assert [cue.text for cue in outro_cues] == ["感谢观看", "欢迎订阅"]
+
+    # English narration with classic Whisper outro hallucination.
+    en_segments = [
+        SimpleNamespace(
+            start=0.2,
+            end=2.0,
+            text="Start your mornings with fresh coffee.",
+            words=[
+                SimpleNamespace(start=0.2, end=0.5, word="Start"),
+                SimpleNamespace(start=0.5, end=0.8, word=" your"),
+                SimpleNamespace(start=0.8, end=1.2, word=" mornings"),
+                SimpleNamespace(start=1.2, end=1.4, word=" with"),
+                SimpleNamespace(start=1.4, end=1.7, word=" fresh"),
+                SimpleNamespace(start=1.7, end=2.0, word=" coffee."),
+            ],
+        ),
+        SimpleNamespace(
+            start=2.1,
+            end=3.0,
+            text="Thank you for watching!",
+            words=[
+                SimpleNamespace(start=2.1, end=2.4, word="Thank"),
+                SimpleNamespace(start=2.4, end=2.6, word=" you"),
+                SimpleNamespace(start=2.6, end=2.8, word=" for"),
+                SimpleNamespace(start=2.8, end=3.0, word=" watching!"),
+            ],
+        ),
+    ]
+    en_cues = native_sub.segments_to_cues(
+        en_segments,
+        shot_start=0.0,
+        shot_end=4.0,
+        aspect="16:9",
+        narration="Start your morning with fresh coffee.",
+    )
+    assert [cue.text for cue in en_cues] == ["Start your mornings with fresh coffee"]
