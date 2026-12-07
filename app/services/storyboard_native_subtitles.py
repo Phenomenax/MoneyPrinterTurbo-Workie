@@ -237,6 +237,42 @@ def download_whisper_model(model_size: str, target_dir: Path) -> str:
     raise last_error
 
 
+_FFMPEG_LIBASS_CACHE: dict[str, bool] = {}
+
+
+def _check_ffmpeg_libass_if_present() -> None:
+    """Fail at preflight if local ffmpeg exists but lacks the ``ass`` filter (libass)."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return
+    cached = _FFMPEG_LIBASS_CACHE.get(ffmpeg_bin)
+    if cached is None:
+        try:
+            proc = subprocess.run(
+                [ffmpeg_bin, "-hide_banner", "-filters"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+            cached = (
+                bool(re.search(r"(?m)^\s*[A-Z.]{3}\s+ass\s+", proc.stdout))
+                if (proc.returncode == 0 and proc.stdout)
+                else True
+            )
+        except Exception:
+            cached = True
+        _FFMPEG_LIBASS_CACHE[ffmpeg_bin] = cached
+    if not cached:
+        raise native.NativeStoryboardError(
+            "local ffmpeg was built without libass ('ass' filter unavailable); "
+            "install an ffmpeg build with libass or disable subtitles with --no-subtitle-enabled",
+            stage="preflight",
+        )
+
+
 def ensure_native_whisper_ready(params=None, plans=None) -> str | None:
     """Fail before paid generation if native post-production subtitles cannot run locally."""
     if params is not None and not getattr(params, "subtitle_enabled", True):
@@ -251,6 +287,7 @@ def ensure_native_whisper_ready(params=None, plans=None) -> str | None:
         except ValueError as exc:
             raise native.NativeStoryboardError(str(exc), stage="preflight") from exc
         resolve_subtitle_font_path(getattr(params, "font_name", None))
+        _check_ffmpeg_libass_if_present()
     from app.services import subtitle as subtitle_service
 
     if subtitle_service.WhisperModel is None:
@@ -266,11 +303,18 @@ def ensure_native_whisper_ready(params=None, plans=None) -> str | None:
         expected_dir = (
             Path(utils.root_dir()) / "models" / f"whisper-{subtitle_service.model_size}"
         )
+        expected_dir.parent.mkdir(parents=True, exist_ok=True)
+        lock_file = expected_dir.parent / f".whisper-{subtitle_service.model_size}.download.lock"
         try:
-            local_path = download_whisper_model(
-                subtitle_service.model_size,
-                expected_dir,
-            )
+            from app.services.wan3_coordinator import file_lock
+
+            with file_lock(lock_file):
+                local_path = subtitle_service.find_local_model_path(subtitle_service.model_size)
+                if not local_path:
+                    local_path = download_whisper_model(
+                        subtitle_service.model_size,
+                        expected_dir,
+                    )
         except Exception as exc:
             raise native.NativeStoryboardError(
                 f"local Whisper model '{subtitle_service.model_size}' is missing "
@@ -990,7 +1034,8 @@ def build_ass_content(
     elif position == "custom":
         alignment = 5
         margin_v = 0
-        percent = float(getattr(params, "custom_position", 70.0) or 70.0)
+        raw_pos = getattr(params, "custom_position", None)
+        percent = 70.0 if raw_pos is None else float(raw_pos)
         min_y = max(10, font_size // 2 + 10)
         max_y = max(min_y, height - min_y)
         pos_y = max(min_y, min(max_y, round(height * (percent / 100.0))))

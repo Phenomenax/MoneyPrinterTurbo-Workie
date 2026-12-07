@@ -148,8 +148,11 @@ class Slot:
         """Hold the shared lock only through POST, never during remote polling."""
         with file_lock(self.root / "submit.lock", stop_event):
             target = self.root / "submit.json"
-            last = json.loads(target.read_text()) if target.exists() else 0
-            delay = max(0.0, SUBMIT_INTERVAL - (time.time() - float(last)))
+            try:
+                last = float(json.loads(target.read_text())) if target.exists() else 0.0
+            except (ValueError, TypeError, OSError):
+                last = 0.0
+            delay = max(0.0, SUBMIT_INTERVAL - (time.time() - last))
             if stop_event is None:
                 time.sleep(delay)
             elif stop_event.wait(delay):
@@ -204,12 +207,14 @@ def acquire_slot(*, base_url: str, probe, stop_event: threading.Event | None = N
     while True:
         check_stopped(stop_event)
         unresolved = []
+        busy_active = 0
         for index in range(CAPACITY):
             owner = FileLock(root / f"slot-{index}.lock")
             slot = Slot(root, index, owner)
             keep = False
             try:
                 if not owner.acquire():
+                    busy_active += 1
                     continue
                 record = _read_record(slot.target, label)
                 if record and record.get("phase") != "reserved":
@@ -225,6 +230,7 @@ def acquire_slot(*, base_url: str, probe, stop_event: threading.Event | None = N
                         unresolved.append(f"{slot.target}: status requires verification ({type(exc).__name__})")
                         continue
                     if not terminal:
+                        busy_active += 1
                         continue
                 check_stopped(stop_event)
                 fields = {"identity": identity} if identity is not None else {}
@@ -234,7 +240,7 @@ def acquire_slot(*, base_url: str, probe, stop_event: threading.Event | None = N
             finally:
                 if not keep:
                     slot.close()
-        if unresolved:
+        if unresolved and busy_active == 0:
             raise CoordinationError(f"{label} capacity cannot be safely reclaimed; " + "; ".join(unresolved))
         if stop_event is None:
             time.sleep(0.5)

@@ -17,14 +17,39 @@ _QUEUED = {"queued", "pending", "waiting", "created"}
 _RUNNING = {"running", "processing", "in_progress", "executing", "active"}
 _FAILED = {"failed", "error", "cancelled", "canceled", "expired"}
 _IDENTIFIER = re.compile(r"^[\w.:-]{1,200}$")
+_PHASE_PRIORITY = {
+    "verifying": 7,
+    "downloading": 6,
+    "generated": 5,
+    "generating": 4,
+    "checking": 3,
+    "remote_queued": 2,
+    "submitting": 1,
+    "extracting_reference": 0,
+}
 
 
 class _Reporter:
     def __init__(self, task_id):
         self.task_id = task_id
         self.activity = {}
+        self._workers = {}
         self.lock = threading.RLock()
         self.last_log_at = 0
+
+    def _select_display_activity(self) -> dict:
+        if not self._workers:
+            return dict(self.activity)
+        # Prefer the most advanced / recently active worker so a newly-starting sibling
+        # does not visually regress an in-flight generating/downloading worker.
+        best = max(
+            self._workers.values(),
+            key=lambda item: (
+                _PHASE_PRIORITY.get(item.get("phase", ""), -1),
+                item.get("updated_at", 0.0),
+            ),
+        )
+        return dict(best)
 
     def publish(self, phase, *, reset=False, **fields):
         # 状态展示属于辅助能力。Redis 短暂不可用不能中断已付费任务，也不能
@@ -32,26 +57,37 @@ class _Reporter:
         try:
             with self.lock:
                 now = time.time()
-                previous = self.activity.get("phase")
-                previous_phase_started = self.activity.get("phase_started_at")
-                if (phase == previous == "downloading"
-                        and now - self.activity.get("updated_at", 0) < 1):
+                worker_key = threading.get_ident()
+                if reset and phase not in {"submitting", "extracting_reference"}:
+                    self._workers.clear()
+                prev_worker = {} if reset else dict(self._workers.get(worker_key) or {})
+                previous = prev_worker.get("phase")
+                previous_phase_started = prev_worker.get("phase_started_at")
+                if (
+                    phase == previous == "downloading"
+                    and now - prev_worker.get("updated_at", 0) < 1
+                ):
                     return
-                self.activity = {} if reset else dict(self.activity)
-                self.activity.setdefault("started_at", now)
-                if reset or previous != phase or previous_phase_started is None:
-                    self.activity["phase_started_at"] = now
-                else:
-                    self.activity["phase_started_at"] = previous_phase_started
-                self.activity.update(phase=phase, updated_at=now, **fields)
+                entry = {} if reset else prev_worker
+                entry.setdefault("started_at", now)
+                entry["phase_started_at"] = (
+                    now
+                    if (reset or previous != phase or previous_phase_started is None)
+                    else previous_phase_started
+                )
+                entry.update(phase=phase, updated_at=now, **fields)
+                self._workers[worker_key] = entry
+                prev_display_phase = self.activity.get("phase")
+                self.activity = self._select_display_activity()
                 sm.state.patch_task(self.task_id, generation_activity=self.activity)
-                if previous != phase or now - self.last_log_at >= 30:
+                if prev_display_phase != self.activity.get("phase") or now - self.last_log_at >= 30:
                     self.last_log_at = now
                     logger.info(
                         "generation activity: phase={}, provider={}, remote_id={}, elapsed={}s",
-                        phase, self.activity.get("provider", ""),
+                        self.activity.get("phase", phase),
+                        self.activity.get("provider", ""),
                         self.activity.get("remote_id", ""),
-                        int(max(0, now - self.activity["started_at"])),
+                        int(max(0, now - self.activity.get("started_at", now))),
                     )
         except Exception as exc:
             logger.debug("could not publish generation activity: {}", type(exc).__name__)

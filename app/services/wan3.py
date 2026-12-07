@@ -6,6 +6,7 @@ import math
 import os
 import threading
 import time
+import uuid
 from time import perf_counter as _perf_counter
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -372,7 +373,7 @@ def upload_temporary_file(
 
     file_name = target.name
     upload_dir = str(policy_data["upload_dir"]).strip().strip("/")
-    object_key = f"{upload_dir}/{file_name}"
+    object_key = f"{upload_dir}/{uuid.uuid4().hex[:8]}-{file_name}"
     try:
         with target.open("rb") as stream:
             files = {

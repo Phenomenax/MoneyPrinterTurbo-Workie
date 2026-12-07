@@ -395,6 +395,50 @@ def test_corrupt_records_fail_closed_and_are_not_overwritten(tmp_path, raw):
     assert target.read_text() == raw
 
 
+def test_single_unresolved_slot_waits_for_healthy_busy_slots_instead_of_cascading_error(tmp_path):
+    root = tmp_path / ".agent-logs/wan3"
+    root.mkdir(parents=True)
+    (root / "slot-0.json").write_text(
+        json.dumps({"phase": "submitting", "task_id": "", "base_url": "base", "pid": 99999}),
+        encoding="utf-8",
+    )
+    healthy_slots = [coordinator.acquire_slot(base_url="base", probe=lambda _id: False) for _ in range(4)]
+    assert len(healthy_slots) == 4
+
+    def release_one():
+        time.sleep(0.15)
+        healthy_slots[0].complete()
+        healthy_slots[0].close()
+
+    releaser = threading.Thread(target=release_one, daemon=True)
+    releaser.start()
+    acquired = None
+    try:
+        acquired = coordinator.acquire_slot(base_url="base", probe=lambda _id: False)
+        assert acquired.target.name != "slot-0.json"
+    finally:
+        if acquired is not None:
+            acquired.complete()
+            acquired.close()
+        for slot in healthy_slots[1:]:
+            slot.complete()
+            slot.close()
+        releaser.join(timeout=2)
+
+
+def test_corrupt_submit_json_does_not_crash_submission(tmp_path):
+    root = tmp_path / ".agent-logs/wan3"
+    root.mkdir(parents=True)
+    (root / "submit.json").write_text("{corrupt", encoding="utf-8")
+    slot = coordinator.acquire_slot(base_url="base", probe=lambda _id: False)
+    try:
+        with slot.submission():
+            pass
+    finally:
+        slot.complete()
+        slot.close()
+
+
 def test_parallel_ledger_writes_do_not_lose_ids(monkeypatch, tmp_path):
     monkeypatch.setattr(material.utils, "task_dir", lambda _id: str(tmp_path))
     with ThreadPoolExecutor(max_workers=5) as executor:
