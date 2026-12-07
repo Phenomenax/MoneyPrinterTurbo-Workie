@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 import time
+from time import perf_counter as _perf_counter
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,26 @@ from app.services import generation_progress
 from app.services import wan3_coordinator as coordinator
 from app.services.video_run_config import DEFAULT_CONCURRENCY, MAX_CONCURRENCY, WAN3
 from app.utils.request_logging import trace_http_call
+
+_REAL_REQUESTS_GET = requests.get
+_REAL_REQUESTS_POST = requests.post
+_HTTP_LOCAL = threading.local()
+
+
+def _http_session() -> requests.Session:
+    session = getattr(_HTTP_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        _HTTP_LOCAL.session = session
+    return session
+
+
+def _http_get():
+    return _http_session().get if requests.get is _REAL_REQUESTS_GET else requests.get
+
+
+def _http_post():
+    return _http_session().post if requests.post is _REAL_REQUESTS_POST else requests.post
 
 
 DEFAULT_MODEL_NAME = "wan3.0-video"
@@ -223,7 +245,7 @@ def generate_videos(
     payload = video_payload(model, resolution, aspect, term, minimum_duration,
                             bool(run_config is not None and run_config.generate_audio),
                             media=media_items or None)
-    slot_started = time.monotonic()
+    slot_started = _perf_counter()
     try:
         slot = coordinator.acquire_slot(
             base_url=base_url,
@@ -233,12 +255,12 @@ def generate_videos(
     except coordinator.CoordinationError as exc:
         logger.warning(
             "pipeline timing: stage=slot_wait, provider=wan3, result=failed, elapsed_s={:.3f}",
-            time.monotonic() - slot_started,
+            _perf_counter() - slot_started,
         )
         raise Wan3UnconfirmedTaskError(str(exc)) from exc
     logger.info(
         "pipeline timing: stage=slot_wait, provider=wan3, result=ok, elapsed_s={:.3f}",
-        time.monotonic() - slot_started,
+        _perf_counter() - slot_started,
     )
     try:
         return _submit_and_wait(slot, payload, base_url, headers, api_key,
@@ -289,7 +311,7 @@ def upload_temporary_file(
     try:
         policy_response = trace_http_call(
             "GET",
-            requests.get,
+            _http_get(),
             f"{base_url}/api/v1/uploads",
             headers=policy_headers,
             params={"action": "getPolicy", "model": model},
@@ -365,7 +387,7 @@ def upload_temporary_file(
             }
             upload_response = trace_http_call(
                 "POST",
-                requests.post,
+                _http_post(),
                 upload_host,
                 files=files,
                 proxies=_proxies(run_config),
@@ -389,11 +411,11 @@ def _submit_and_wait(slot, payload, base_url, headers, api_key,
                      minimum_duration, term, on_task_created, stop_event,
                      run_config=None, before_submit=None):
     generation_progress.submitting("wan3")
-    submit_started = time.monotonic()
+    submit_started = _perf_counter()
     with slot.submission(stop_event, before_submit=before_submit):
         try:
             response = trace_http_call(
-                "POST", requests.post,
+                "POST", _http_post(),
                 f"{base_url}/api/v1/services/aigc/video-generation/video-synthesis",
                 headers=headers, json=payload, proxies=_proxies(run_config),
                 verify=_tls_verify(run_config), timeout=(30, 60), allow_redirects=False,
@@ -401,13 +423,13 @@ def _submit_and_wait(slot, payload, base_url, headers, api_key,
         except Exception as exc:
             logger.warning(
                 "pipeline timing: stage=submit, provider=wan3, result=failed, elapsed_s={:.3f}",
-                time.monotonic() - submit_started,
+                _perf_counter() - submit_started,
             )
             raise Wan3UnconfirmedTaskError(
                 "Wan3 submission returned no response; a paid task may exist remotely: "
                 f"error={type(exc).__name__}, detail={_redact(exc, api_key, run_config)}"
             ) from exc
-    submit_elapsed = time.monotonic() - submit_started
+    submit_elapsed = _perf_counter() - submit_started
 
     status = _status_code(response)
     if 300 <= status < 400 or status >= 500 or status == 0:
@@ -495,7 +517,7 @@ def recover_video(task_id, prompt, seconds, run_config):
 def _probe_terminal(task_id, base_url, headers, run_config=None):
     """Read-only recovery of an orphan; never resubmit or assume a timeout ended it."""
     response = trace_http_call(
-        "GET", requests.get, f"{base_url}/api/v1/tasks/{quote(task_id, safe='')}",
+        "GET", _http_get(), f"{base_url}/api/v1/tasks/{quote(task_id, safe='')}",
         headers=headers, proxies=_proxies(run_config), verify=_tls_verify(run_config),
         timeout=(10, 10), allow_redirects=False,
     )
@@ -528,13 +550,14 @@ def _wait_for_task(*, task_id: str, base_url: str, headers: dict[str, str], api_
     task_url = f"{base_url}/api/v1/tasks/{quote(task_id, safe='')}"
     failures = 0
     observed_state: str | None = None
-    state_started = wait_started
+    perf_started = _perf_counter()
+    state_started = perf_started
     queue_elapsed = 0.0
     generate_elapsed = 0.0
 
     def _record_state_transition(next_state: str | None) -> None:
         nonlocal observed_state, state_started, queue_elapsed, generate_elapsed
-        now = time.monotonic()
+        now = _perf_counter()
         if observed_state == "PENDING":
             queue_elapsed += now - state_started
         elif observed_state == "RUNNING":
@@ -553,13 +576,13 @@ def _wait_for_task(*, task_id: str, base_url: str, headers: dict[str, str], api_
                 task_id,
                 queue_elapsed,
                 generate_elapsed,
-                time.monotonic() - wait_started,
+                _perf_counter() - perf_started,
             )
             raise Wan3UnconfirmedTaskError(f"Wan3 local wait timed out; remote task may still be running: id={task_id}", task_id=task_id)
         phase_timeout = max(min(remaining / 2.0, 30.0), 0.001)
         try:
             response = trace_http_call(
-                "GET", requests.get, task_url, headers=headers,
+                "GET", _http_get(), task_url, headers=headers,
                 proxies=_proxies(run_config), verify=_tls_verify(run_config),
                 timeout=(phase_timeout, phase_timeout), allow_redirects=False,
             )
@@ -602,7 +625,7 @@ def _wait_for_task(*, task_id: str, base_url: str, headers: dict[str, str], api_
                 task_id,
                 queue_elapsed,
                 generate_elapsed,
-                time.monotonic() - wait_started,
+                _perf_counter() - perf_started,
             )
             return body
         if status in {"FAILED", "CANCELED", "CANCELLED"}:
@@ -613,7 +636,7 @@ def _wait_for_task(*, task_id: str, base_url: str, headers: dict[str, str], api_
                 status.lower(),
                 queue_elapsed,
                 generate_elapsed,
-                time.monotonic() - wait_started,
+                _perf_counter() - perf_started,
             )
             raise Wan3Error(f"Wan3 task failed: id={task_id}, status={status}, {_response_error(body, api_key, run_config)}", task_id=task_id)
         if status not in {"PENDING", "RUNNING"}:

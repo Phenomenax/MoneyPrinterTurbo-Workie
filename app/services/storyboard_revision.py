@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
-import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -49,16 +49,36 @@ def request_hash(plan, config, aspect):
 
 
 def copy_clip(source, target, expected):
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.is_file() and cp.digest(target) == expected:
+    target_path = Path(target)
+    source_path = Path(source)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    if target_path.is_file() and cp.digest(target_path) == expected:
         return
-    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+    if cp.digest(source_path) != expected:
+        raise ValueError("镜头素材在复制时发生变化，请重新预检。")
+    with tempfile.NamedTemporaryFile(dir=target_path.parent, delete=False) as stream:
         temporary = Path(stream.name)
     try:
-        shutil.copyfile(source, temporary)
-        if cp.digest(temporary) != expected:
+        temporary.unlink(missing_ok=True)
+        try:
+            os.link(source_path, temporary)
+            if cp.digest(temporary) != expected:
+                raise ValueError("镜头素材在复制时发生变化，请重新预检。")
+            os.replace(temporary, target_path)
+            return
+        except OSError:
+            pass
+        hasher = hashlib.sha256()
+        with source_path.open("rb") as src, temporary.open("wb") as dst:
+            while True:
+                chunk = src.read(1024 * 1024)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                dst.write(chunk)
+        if hasher.hexdigest() != expected:
             raise ValueError("镜头素材在复制时发生变化，请重新预检。")
-        os.replace(temporary, target)
+        os.replace(temporary, target_path)
     finally:
         temporary.unlink(missing_ok=True)
 

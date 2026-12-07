@@ -581,7 +581,7 @@ def test_task_failure_keeps_every_seedance_id(monkeypatch):
 
 @pytest.mark.parametrize("argv, message", [
     (["--video-subject", "x", "--video-config-from-env"], "explicit --video-source"),
-    (["--video-subject", "x", "--video-source", "pexels", "--video-config-from-env"], "supports --video-source"),
+    (["--video-subject", "x", "--video-source", "local", "--video-config-from-env"], "supports --video-source"),
     (["--batch-file", "t.json", "--video-source", "wan3", "--video-config-from-env"], "--batch-file"),
 ])
 def test_cli_environment_mode_argument_rules(capsys, argv, message):

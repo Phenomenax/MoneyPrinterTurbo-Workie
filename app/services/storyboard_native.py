@@ -11,7 +11,9 @@ import os
 import shutil
 import struct
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -20,7 +22,12 @@ FADE_SECONDS = 0.2
 FPS = 30
 SAMPLE_RATE = 48000
 MAX_USER_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_USER_VIDEO_BYTES = 200 * 1024 * 1024
 _NO_AUDIO_FAMILIES = {"seedance-1.0-pro", "seedance-1.0-pro-fast"}
+_VIDEO_MEDIA_ROLES = frozenset({"reference_video", "source_video"})
+_INSPECT_CLIP_CACHE_LOCK = threading.Lock()
+_INSPECT_CLIP_CACHE: dict[tuple[str, int, int], dict[str, float | int]] = {}
+_INSPECT_CLIP_CACHE_MAX = 256
 
 
 class NativeStoryboardError(ValueError):
@@ -93,6 +100,32 @@ def _sniff_image_metadata(path: Path) -> tuple[str, int, int, int, str]:
     )
 
 
+def _sniff_video_metadata(path: Path) -> tuple[str, int, int, int, str]:
+    """Validate a local reference/source video file using stdlib header sniffing."""
+    if not path.is_file():
+        raise NativeStoryboardError(f"reference video does not exist: {path.name}")
+    size = path.stat().st_size
+    if size <= 0:
+        raise NativeStoryboardError(f"reference video is empty: {path.name}")
+    if size > MAX_USER_VIDEO_BYTES:
+        raise NativeStoryboardError(
+            f"reference video exceeds {MAX_USER_VIDEO_BYTES // (1024 * 1024)}MB limit: {path.name}"
+        )
+    with path.open("rb") as stream:
+        head = stream.read(32)
+        stream.seek(0)
+        sha = hashlib.file_digest(stream, "sha256").hexdigest()
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        brand = head[8:12]
+        mime = "video/quicktime" if brand == b"qt  " else "video/mp4"
+        return mime, 0, 0, size, sha
+    if len(head) >= 4 and head[:4] == b"\x1a\x45\xdf\xa3":
+        return "video/webm" if path.suffix.lower() == ".webm" else "video/x-matroska", 0, 0, size, sha
+    raise NativeStoryboardError(
+        f"unsupported or corrupted reference video format (expected MP4/MOV/WEBM/MKV): {path.name}"
+    )
+
+
 def _jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
     index = 2
     length = len(data)
@@ -136,6 +169,8 @@ def _validate_shot_media(shot, run_config, meta_cache: dict[str, tuple[str, int,
     )
     max_refs = getattr(run_config, "max_reference_images", 20 if run_config.source == "wan3" else 9)
     exclusive = getattr(run_config, "keyframe_reference_exclusive", run_config.source == "wan3")
+    supports_v2v = bool(getattr(run_config, "supports_video_to_video", False))
+    max_ref_videos = int(getattr(run_config, "max_reference_videos", 0) or 0)
 
     has_explicit_keyframe = any(
         b.role in {"first_frame", "last_frame"} and not b.is_anchor for b in bindings
@@ -164,10 +199,19 @@ def _validate_shot_media(shot, run_config, meta_cache: dict[str, tuple[str, int,
                 "请改用首帧模式或切换至 Wan3 / Seedance 2.x",
                 shot=shot.index,
             )
+        if role in _VIDEO_MEDIA_ROLES and not supports_v2v:
+            raise NativeStoryboardError(
+                f"模型 {run_config.model_family} 不支持视频生视频/参考视频（{role}）",
+                shot=shot.index,
+            )
         path_key = str(binding.path)
         if path_key not in meta_cache:
             try:
-                meta_cache[path_key] = _sniff_image_metadata(Path(path_key))
+                meta_cache[path_key] = (
+                    _sniff_video_metadata(Path(path_key))
+                    if role in _VIDEO_MEDIA_ROLES
+                    else _sniff_image_metadata(Path(path_key))
+                )
             except NativeStoryboardError as exc:
                 raise NativeStoryboardError(str(exc), shot=shot.index) from exc
         media_type, _w, _h, size, sha = meta_cache[path_key]
@@ -186,6 +230,7 @@ def _validate_shot_media(shot, run_config, meta_cache: dict[str, tuple[str, int,
     first_count = sum(1 for item in resolved if item.role == "first_frame")
     last_count = sum(1 for item in resolved if item.role == "last_frame")
     ref_count = sum(1 for item in resolved if item.role == "reference_image")
+    ref_video_count = sum(1 for item in resolved if item.role in _VIDEO_MEDIA_ROLES)
     if first_count > 1:
         raise NativeStoryboardError("单个镜头最多只能指定 1 张首帧图片（first_frame）", shot=shot.index)
     if last_count > 1:
@@ -204,6 +249,11 @@ def _validate_shot_media(shot, run_config, meta_cache: dict[str, tuple[str, int,
     if ref_count > max_refs:
         raise NativeStoryboardError(
             f"模型 {run_config.model_family} 单镜最多支持 {max_refs} 张参考图，当前有 {ref_count} 张",
+            shot=shot.index,
+        )
+    if ref_video_count > 0 and max_ref_videos > 0 and ref_video_count > max_ref_videos:
+        raise NativeStoryboardError(
+            f"模型 {run_config.model_family} 单镜最多支持 {max_ref_videos} 个参考视频，当前有 {ref_video_count} 个",
             shot=shot.index,
         )
     return tuple(resolved)
@@ -347,8 +397,8 @@ def build_generation_plan(storyboard, run_config):
     return plans
 
 
-def inspect_clip(filename):
-    """Decode both tracks completely. Digital silence is valid; missing samples are not."""
+def _inspect_clip_full_decode(filename):
+    """Full frame decode fallback when packet timestamps/durations are missing or unreliable."""
     import av
 
     starts, ends = {"video": [], "audio": []}, {"video": [], "audio": []}
@@ -374,10 +424,6 @@ def inspect_clip(filename):
             start = float(frame.time) if frame.time is not None else (ends[kind][-1] if ends[kind] else 0)
             if not math.isfinite(start) or not math.isfinite(length) or length <= 0:
                 raise NativeStoryboardError("invalid media timestamps", stage="audio_validation")
-            # Matroska, for example, rounds 30 fps timestamps to milliseconds.
-            # Do not turn that timestamp quantization into one extra frame per
-            # clip. Use decoded frame/sample counts for regular timelines, and
-            # actual timestamps for variable-rate or discontinuous timelines.
             step = frame.samples / frame.sample_rate if kind == "audio" else 1 / rate
             tolerance = float(frame.time_base or 0) + 1e-7
             if starts[kind] and abs(start - starts[kind][0] - elapsed[kind]) > tolerance:
@@ -397,6 +443,141 @@ def inspect_clip(filename):
     return {"duration": duration, "width": width, "height": height,
             "video_offset": min(starts["video"]) - origin,
             "audio_offset": min(starts["audio"]) - origin, "audio_samples": counts["audio"]}
+
+
+def inspect_clip(filename):
+    """Verify both tracks and compute exact timeline without full 1080p video decoding.
+
+    Demuxes video packets (decoding only until the first video frame verifies
+    decodability & dimensions) while decoding audio packets completely to catch
+    corrupt audio frames and measure exact samples. Falls back to full decode
+    when video packet timestamps/durations are missing. Results are stat-cached.
+    """
+    import av
+
+    resolved_path = Path(filename).resolve()
+    try:
+        st = resolved_path.stat()
+        cache_key = (str(resolved_path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        cache_key = None
+
+    if cache_key is not None:
+        with _INSPECT_CLIP_CACHE_LOCK:
+            cached = _INSPECT_CLIP_CACHE.get(cache_key)
+            if cached is not None:
+                return dict(cached)
+
+    v_spans: list[tuple[float, float, float]] = []
+    a_starts: list[float] = []
+    a_ends: list[float] = []
+    a_counts = 0
+    a_elapsed = 0.0
+    a_regular = True
+    decoded_v_ok = False
+    need_full_decode = False
+
+    with av.open(str(filename), options={"err_detect": "explode"}) as media:
+        if not media.streams.video or not media.streams.audio:
+            raise NativeStoryboardError("video has no usable video/audio track", stage="audio_validation")
+        v_stream = media.streams.video[0]
+        a_stream = media.streams.audio[0]
+        width, height = v_stream.width, v_stream.height
+        rate = float(v_stream.average_rate or FPS)
+        v_stream_tb = float(v_stream.time_base or 0)
+
+        for packet in media.demux(v_stream, a_stream):
+            if getattr(packet, "is_corrupt", False):
+                raise NativeStoryboardError("corrupt media frame", stage="audio_validation")
+            stream_type = packet.stream.type
+            if stream_type == "video":
+                if not decoded_v_ok:
+                    for frame in packet.decode():
+                        if getattr(frame, "is_corrupt", False):
+                            raise NativeStoryboardError("corrupt media frame", stage="audio_validation")
+                        if frame.width > 0 and frame.height > 0:
+                            width, height = frame.width, frame.height
+                        decoded_v_ok = True
+                        break
+                if packet.size <= 0 and packet.pts is None and packet.dts is None:
+                    continue
+                tb = float(packet.time_base or 0) or v_stream_tb
+                if packet.pts is None or tb <= 0:
+                    need_full_decode = True
+                    break
+                start = float(packet.pts) * tb
+                length = (float(packet.duration) * tb) if packet.duration else (1.0 / rate)
+                if not math.isfinite(start) or not math.isfinite(length) or length <= 0:
+                    raise NativeStoryboardError("invalid media timestamps", stage="audio_validation")
+                v_spans.append((start, length, tb))
+            elif stream_type == "audio":
+                for frame in packet.decode():
+                    if getattr(frame, "is_corrupt", False):
+                        raise NativeStoryboardError("corrupt media frame", stage="audio_validation")
+                    if frame.samples <= 0:
+                        continue
+                    length = frame.samples / frame.sample_rate
+                    start = float(frame.time) if frame.time is not None else (a_ends[-1] if a_ends else 0.0)
+                    if not math.isfinite(start) or not math.isfinite(length) or length <= 0:
+                        raise NativeStoryboardError("invalid media timestamps", stage="audio_validation")
+                    tolerance = float(frame.time_base or 0) + 1e-7
+                    if a_starts and abs(start - a_starts[0] - a_elapsed) > tolerance:
+                        a_regular = False
+                    a_elapsed += length
+                    a_starts.append(start)
+                    a_ends.append(start + length)
+                    a_counts += frame.samples
+
+        if not need_full_decode and not decoded_v_ok and v_spans:
+            for frame in v_stream.codec_context.decode(None):
+                if getattr(frame, "is_corrupt", False):
+                    raise NativeStoryboardError("corrupt media frame", stage="audio_validation")
+                if frame.width > 0 and frame.height > 0:
+                    width, height = frame.width, frame.height
+                decoded_v_ok = True
+                break
+
+    if need_full_decode:
+        result = _inspect_clip_full_decode(filename)
+    else:
+        if not decoded_v_ok or not v_spans or a_counts <= 0 or width <= 0 or height <= 0:
+            raise NativeStoryboardError("video/audio track contains no valid frames or samples", stage="audio_validation")
+        v_spans.sort(key=lambda item: item[0])
+        v_first = v_spans[0][0]
+        v_elapsed = 0.0
+        v_regular = True
+        v_max_end = v_first
+        step = 1.0 / rate
+        for idx, (start, length, tb) in enumerate(v_spans):
+            tolerance = tb + 1e-7
+            if idx > 0 and abs(start - v_first - v_elapsed) > tolerance:
+                v_regular = False
+            if abs(length - step) > tolerance:
+                v_regular = False
+            v_elapsed += step
+            end = start + length
+            if end > v_max_end:
+                v_max_end = end
+        v_extent = (v_first + v_elapsed) if v_regular else v_max_end
+        a_min = min(a_starts)
+        a_extent = (a_starts[0] + a_elapsed) if a_regular else max(a_ends)
+        origin = min(v_first, a_min)
+        duration = max(v_extent, a_extent) - origin
+        result = {
+            "duration": duration,
+            "width": width,
+            "height": height,
+            "video_offset": v_first - origin,
+            "audio_offset": a_min - origin,
+            "audio_samples": a_counts,
+        }
+
+    if cache_key is not None:
+        with _INSPECT_CLIP_CACHE_LOCK:
+            if len(_INSPECT_CLIP_CACHE) >= _INSPECT_CLIP_CACHE_MAX:
+                _INSPECT_CLIP_CACHE.clear()
+            _INSPECT_CLIP_CACHE[cache_key] = dict(result)
+    return result
 
 
 _MAX_AUTO_NATIVE_THREADS = 8
@@ -492,12 +673,18 @@ def render_native(clips, plans, output_file, *, aspect, threads=2, fit_mode="cov
             attempt_dir.mkdir(parents=True, exist_ok=True)
             attempt_started = time.monotonic()
             encode_started = attempt_started
-            normalized = []
+            normalized: list[str] = [""] * len(clips)
             try:
                 codec_args = _build_native_video_codec_args(codec)
-                for index, (clip, info, frames) in enumerate(
-                    zip(clips, media_info, frame_counts, strict=True)
-                ):
+                max_workers = (
+                    min(len(clips), 3)
+                    if codec != "libx264"
+                    else min(len(clips), max(1, (os.cpu_count() or 2) // 2), 4)
+                )
+                worker_threads = max(1, encode_threads // max(1, max_workers))
+                ffmpeg_bin = utils.get_ffmpeg_binary()
+
+                def _normalize_one(index: int, clip, info, frames: int) -> tuple[int, str]:
                     shot_started = time.monotonic()
                     duration = info["duration"]
                     padded_seconds = frames / FPS
@@ -524,11 +711,11 @@ def render_native(clips, plans, output_file, *, aspect, threads=2, fit_mode="cov
                     )
                     target = str(attempt_dir / f"shot-{index:04d}.mkv")
                     command = [
-                        utils.get_ffmpeg_binary(), "-y", "-v", "error", "-i", str(clip),
+                        ffmpeg_bin, "-y", "-v", "error", "-i", str(clip),
                         "-map", "0:v:0", "-map", "0:a:0", "-vf", visual_filter,
                         "-af", audio_filter, *codec_args,
                         "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-ar", str(SAMPLE_RATE),
-                        "-ac", "2", "-threads", str(encode_threads), target,
+                        "-ac", "2", "-threads", str(worker_threads), target,
                     ]
                     result = video._run_concat_with_heartbeat(command, target)
                     shot_elapsed = time.monotonic() - shot_started
@@ -551,7 +738,36 @@ def render_native(clips, plans, output_file, *, aspect, threads=2, fit_mode="cov
                         codec,
                         shot_elapsed,
                     )
-                    normalized.append(target)
+                    return index, target
+
+                if max_workers <= 1:
+                    for index, (clip, info, frames) in enumerate(
+                        zip(clips, media_info, frame_counts, strict=True)
+                    ):
+                        _, target = _normalize_one(index, clip, info, frames)
+                        normalized[index] = target
+                else:
+                    with ThreadPoolExecutor(
+                        max_workers=max_workers, thread_name_prefix="native-encode"
+                    ) as pool:
+                        futures = [
+                            pool.submit(_normalize_one, index, clip, info, frames)
+                            for index, (clip, info, frames) in enumerate(
+                                zip(clips, media_info, frame_counts, strict=True)
+                            )
+                        ]
+                        first_error: BaseException | None = None
+                        for fut in futures:
+                            try:
+                                idx, target = fut.result()
+                                normalized[idx] = target
+                            except TimeoutError as exc:
+                                first_error = exc
+                            except Exception as exc:
+                                if first_error is None:
+                                    first_error = exc
+                        if first_error is not None:
+                            raise first_error
                 encode_elapsed = time.monotonic() - encode_started
                 concat_started = time.monotonic()
                 staged = str(attempt_dir / "final.mp4")

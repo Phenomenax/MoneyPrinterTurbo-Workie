@@ -15,13 +15,11 @@ from difflib import SequenceMatcher
 from pathlib import Path
 
 from loguru import logger
-from PIL import ImageColor, ImageFont
 
 from app.config import config
 from app.models import const
 from app.models.schema import VideoAspect
 from app.services import storyboard_native as native
-from app.services import subtitle as subtitle_service
 from app.utils import file_security, utils
 from app.utils.subtitle_reader import file_to_subtitles
 from app.utils.subtitle_writer import write_subtitle_file
@@ -129,6 +127,8 @@ def resolve_subtitle_font_path(font_name: str | None) -> Path:
 
 def extract_font_face(font_path: Path) -> tuple[str, bool]:
     try:
+        from PIL import ImageFont
+
         family, style = ImageFont.truetype(str(font_path), 32).getname()
         family = (family or "").strip() or font_path.stem
         is_bold = "bold" in (style or "").lower()
@@ -251,6 +251,8 @@ def ensure_native_whisper_ready(params=None, plans=None) -> str | None:
         except ValueError as exc:
             raise native.NativeStoryboardError(str(exc), stage="preflight") from exc
         resolve_subtitle_font_path(getattr(params, "font_name", None))
+    from app.services import subtitle as subtitle_service
+
     if subtitle_service.WhisperModel is None:
         raise native.NativeStoryboardError(
             "faster-whisper is not available in MPT; install faster-whisper "
@@ -726,10 +728,10 @@ def extract_shot_audio(
         "-y",
         "-v",
         "error",
-        "-i",
-        str(video_file),
         "-ss",
         f"{max(0.0, start_seconds):.6f}",
+        "-i",
+        str(video_file),
         "-t",
         f"{max(0.001, duration_seconds):.6f}",
         "-vn",
@@ -825,6 +827,8 @@ def generate_native_subtitles(
                 shot_index=plan.index,
                 remote_id=getattr(plan, "remote_task_id", None),
             )
+            from app.services import subtitle as subtitle_service
+
             try:
                 segments, _info = subtitle_service.transcribe_audio(
                     str(wav_path),
@@ -912,7 +916,18 @@ def _format_ass_time(seconds: float) -> str:
 
 
 def hex_to_ass_color(color: str, alpha: int = 0) -> str:
-    red, green, blue = ImageColor.getrgb(color)
+    text = (color or "").strip()
+    if len(text) == 7 and text[0] == "#":
+        try:
+            red, green, blue = int(text[1:3], 16), int(text[3:5], 16), int(text[5:7], 16)
+        except ValueError:
+            from PIL import ImageColor
+
+            red, green, blue = ImageColor.getrgb(color)
+    else:
+        from PIL import ImageColor
+
+        red, green, blue = ImageColor.getrgb(color)
     clamped_alpha = max(0, min(255, int(alpha)))
     return f"&H{clamped_alpha:02X}{blue:02X}{green:02X}{red:02X}"
 

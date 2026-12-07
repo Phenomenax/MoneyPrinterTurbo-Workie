@@ -1,7 +1,9 @@
 import hashlib
 import math
 import os
+import threading
 import time
+from time import perf_counter as _perf_counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Mapping
@@ -16,6 +18,26 @@ from app.config import config
 from app.services import generation_progress
 from app.services import wan3_coordinator as coordinator
 from app.models.schema import MaterialInfo, VideoAspect
+
+_REAL_REQUESTS_GET = requests.get
+_REAL_REQUESTS_POST = requests.post
+_HTTP_LOCAL = threading.local()
+
+
+def _http_session() -> requests.Session:
+    session = getattr(_HTTP_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        _HTTP_LOCAL.session = session
+    return session
+
+
+def _http_get():
+    return _http_session().get if requests.get is _REAL_REQUESTS_GET else requests.get
+
+
+def _http_post():
+    return _http_session().post if requests.post is _REAL_REQUESTS_POST else requests.post
 
 
 DEFAULT_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
@@ -472,7 +494,7 @@ def _material(task, task_id, provider_id, term, duration, rendition) -> Material
 def _post_submission(tasks_url, payload, headers, api_key, endpoint):
     try:
         return trace_http_call(
-            "POST", requests.post,
+            "POST", _http_post(),
             tasks_url,
             json=payload,
             headers=headers,
@@ -688,7 +710,7 @@ def _endpoint_namespace(tasks_url: str) -> str:
 def _probe_terminal(task_id: str, endpoint: SeedanceEndpoint, headers) -> bool:
     """Read-only recovery query; never resubmits and never infers termination."""
     response = trace_http_call(
-        "GET", requests.get,
+        "GET", _http_get(),
         f"{endpoint.tasks_url}/{quote(task_id, safe='')}",
         headers=headers,
         proxies=_proxies(endpoint),
@@ -745,13 +767,14 @@ def _wait_for_task(
     generation_progress.remote(provider, task_id)
     consecutive_failures = 0
     observed_state: str | None = None
-    state_started = wait_started
+    perf_started = _perf_counter()
+    state_started = perf_started
     queue_elapsed = 0.0
     generate_elapsed = 0.0
 
     def _record_state_transition(next_state: str | None) -> None:
         nonlocal observed_state, state_started, queue_elapsed, generate_elapsed
-        now = time.monotonic()
+        now = _perf_counter()
         if observed_state in {"queued", "pending", "waiting", "created"}:
             queue_elapsed += now - state_started
         elif observed_state in {"running", "processing", "in_progress", "executing", "active"}:
@@ -770,7 +793,7 @@ def _wait_for_task(
                 task_id,
                 queue_elapsed,
                 generate_elapsed,
-                time.monotonic() - wait_started,
+                _perf_counter() - perf_started,
             )
             raise VolcEngineSeedanceUnconfirmedTaskError(
                 "Seedance task is still running after the configured local wait "
@@ -784,7 +807,7 @@ def _wait_for_task(
         phase_timeout = max(min(remaining / 2.0, 30.0), 0.001)
         try:
             response = trace_http_call(
-                "GET", requests.get,
+                "GET", _http_get(),
                 f"{tasks_url}/{quote(task_id, safe='')}",
                 headers=headers,
                 proxies=_proxies(endpoint),
@@ -870,7 +893,7 @@ def _wait_for_task(
                 task_id,
                 queue_elapsed,
                 generate_elapsed,
-                time.monotonic() - wait_started,
+                _perf_counter() - perf_started,
             )
             return body
         if status in TERMINAL_FAILURE_STATUSES:
@@ -882,7 +905,7 @@ def _wait_for_task(
                 status,
                 queue_elapsed,
                 generate_elapsed,
-                time.monotonic() - wait_started,
+                _perf_counter() - perf_started,
             )
             raise VolcEngineSeedanceError(
                 "Seedance task did not produce a video: "

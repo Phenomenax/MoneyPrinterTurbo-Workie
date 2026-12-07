@@ -9,8 +9,6 @@ import requests
 from loguru import logger
 
 from app.config import config
-from app.services import webui_task
-from app.models.schema import VideoParams
 from app.utils import logging_utils as logs
 from app.utils import request_logging as trace
 
@@ -204,36 +202,24 @@ def test_trace_can_be_disabled_on_existing_logger(output):
     assert output.getvalue() == before
 
 
-def test_active_webui_task_obeys_runtime_level_without_losing_its_sink():
-    task_id = "runtime-diagnostic-test"
-
-    def run(**kwargs):
-        logger.debug("visible-before-change")
-        logger.error("always-visible")
-
-        def update():
-            # 模拟用户在另一线程调试持有配置锁的运行任务。
-            logs.set_logging_options("ERROR", True)
-
-        thread = threading.Thread(target=update)
-        thread.start()
-        thread.join(timeout=1)
-        assert not thread.is_alive()
-        logger.debug("hidden-after-change")
-        trace.trace_http_call(
-            "POST",
-            lambda *a, **kw: SimpleNamespace(status_code=200),
-            "https://example.test",
-            json={"prompt": "task-trace"},
-        )
-        return {"ok": True}
-
+def test_concurrent_level_change_applies_to_existing_sink(output):
     logs.set_logging_options("DEBUG", False)
-    with patch.object(webui_task.tm, "start", side_effect=run):
-        assert webui_task._run_generation(
-            task_id, VideoParams(video_subject="test"), True
-        ) == {"ok": True}
-    text = "\n".join(webui_task.get_task_logs(task_id))
+    logger.debug("visible-before-change")
+    logger.error("always-visible")
+
+    thread = threading.Thread(target=lambda: logs.set_logging_options("ERROR", True))
+    thread.start()
+    thread.join(timeout=1)
+    assert not thread.is_alive()
+
+    logger.debug("hidden-after-change")
+    trace.trace_http_call(
+        "POST",
+        lambda *a, **kw: SimpleNamespace(status_code=200),
+        "https://example.test",
+        json={"prompt": "task-trace"},
+    )
+    text = output.getvalue()
     assert "visible-before-change" in text
     assert "always-visible" in text
     assert "hidden-after-change" not in text

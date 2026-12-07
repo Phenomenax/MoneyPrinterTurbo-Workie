@@ -7,10 +7,6 @@ import tempfile
 import threading
 from timeit import default_timer as timer
 
-try:
-    from faster_whisper import WhisperModel
-except ImportError:
-    WhisperModel = None
 from loguru import logger
 
 from app.config import config
@@ -18,6 +14,26 @@ from app.models import const
 from app.utils import utils
 from app.utils.subtitle_reader import file_to_subtitles as file_to_subtitles
 from app.utils.subtitle_writer import write_subtitle_file
+
+_UNLOADED = object()
+
+
+def _get_whisper_model_cls():
+    cls = globals().get("WhisperModel", _UNLOADED)
+    if cls is _UNLOADED:
+        try:
+            from faster_whisper import WhisperModel as loaded_cls
+        except ImportError:
+            loaded_cls = None
+        globals()["WhisperModel"] = loaded_cls
+        return loaded_cls
+    return cls
+
+
+def __getattr__(name: str):
+    if name == "WhisperModel":
+        return _get_whisper_model_cls()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 model_size = config.whisper.get("model_size", "large-v3-turbo")
 device = config.whisper.get("device", "auto")
@@ -177,7 +193,7 @@ def find_local_model_path(
     for candidate in candidates:
         if candidate.is_dir() and (candidate / "model.bin").is_file():
             return str(candidate)
-    if check_hf_cache and WhisperModel is not None:
+    if check_hf_cache and _get_whisper_model_cls() is not None:
         try:
             from faster_whisper.utils import download_model
 
@@ -198,7 +214,8 @@ def _ensure_model_loaded(*, local_files_only: bool = False, force_cpu: bool = Fa
     with _model_init_lock:
         if model is not None and (not force_cpu or _loaded_device == "cpu"):
             return True
-        if WhisperModel is None:
+        whisper_cls = _get_whisper_model_cls()
+        if whisper_cls is None:
             return False
         local_path = find_local_model_path(model_size, check_hf_cache=local_files_only)
         if local_files_only and not local_path:
@@ -219,7 +236,7 @@ def _ensure_model_loaded(*, local_files_only: bool = False, force_cpu: bool = Fa
             f"loading model: {model_path}, device: {resolved_device}, compute_type: {resolved_compute}"
         )
         try:
-            model = WhisperModel(
+            model = whisper_cls(
                 model_size_or_path=model_path,
                 device=resolved_device,
                 compute_type=resolved_compute,
@@ -236,7 +253,7 @@ def _ensure_model_loaded(*, local_files_only: bool = False, force_cpu: bool = Fa
                     f"CUDA whisper initialization failed ({e}); falling back to cpu/int8"
                 )
                 try:
-                    model = WhisperModel(
+                    model = whisper_cls(
                         model_size_or_path=model_path,
                         device="cpu",
                         compute_type="int8",
@@ -269,7 +286,7 @@ def transcribe_audio(
     hallucination_silence_threshold: float | None = None,
     local_files_only: bool = False,
 ):
-    if WhisperModel is None:
+    if _get_whisper_model_cls() is None:
         raise RuntimeError("faster_whisper is not installed")
     if not _ensure_model_loaded(local_files_only=local_files_only):
         raise RuntimeError(f"failed to load local whisper model '{model_size}'")
@@ -314,7 +331,7 @@ def create(
     log_details: bool = True,
     initial_prompt: str | None = None,
 ):
-    if WhisperModel is None:
+    if _get_whisper_model_cls() is None:
         logger.warning("faster_whisper not available, skipping whisper subtitle generation")
         return ""
     if not _ensure_model_loaded():
