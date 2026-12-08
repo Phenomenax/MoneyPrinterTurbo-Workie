@@ -65,6 +65,7 @@ class TaskProgress:
         self._last_phase_key = None
         self._last_activity_phase_started = None
         self._phase_started_at = None
+        self._last_written_snapshot = None
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self):
@@ -125,7 +126,7 @@ class TaskProgress:
             phase_started_at = self._resolve_phase_started_at(
                 stage, clips_completed, raw_activity, activity, now_iso
             )
-            payload = {
+            snapshot = {
                 "version": 1,
                 "task_id": self.task_id,
                 "status": status or ("failed" if task.get("state") == -1 else "running"),
@@ -137,14 +138,17 @@ class TaskProgress:
                 "pipeline": pipeline if pipeline in PIPELINES else None,
                 "generation_activity": activity,
                 "phase_started_at": phase_started_at,
-                "updated_at": now_iso,
             }
+            if status is None and snapshot == self._last_written_snapshot:
+                return
+            payload = {**snapshot, "updated_at": now_iso}
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temp = self.path.with_name(f".{self.path.name}.{os.getpid()}.{uuid4().hex}.tmp")
             temp.write_text(json.dumps(payload), encoding="utf-8")
             for attempt in range(5):
                 try:
                     temp.replace(self.path)
+                    self._last_written_snapshot = snapshot
                     break
                 except PermissionError:
                     if attempt == 4:

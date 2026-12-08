@@ -898,12 +898,14 @@ class StoryboardCliTests(unittest.TestCase):
             automatic = cli.parse_args(["--video-subject", "示例", "--storyboard", path])
             replacement = cli.parse_args([
                 "--video-subject", "示例",
-                "--video-source", "pexels",
+                "--video-source", "volcengine_seedance",
+                "--confirm-seedance-charge",
                 "--storyboard", path,
             ])
             with self.assertRaises(SystemExit):
                 cli.parse_args([
-                    "--video-source", "pexels",
+                    "--video-source", "volcengine_seedance",
+                    "--confirm-seedance-charge",
                     "--storyboard", _write_board(tmp, _board("| later | Wide | 房间 | 你好 | bed |", "你好"), "invalid.md"),
                 ])
         self.assertEqual(spaced.video_clip_duration, 5)
@@ -911,7 +913,7 @@ class StoryboardCliTests(unittest.TestCase):
         self.assertIsNone(automatic.video_clip_duration)
         self.assertEqual(len(automatic.storyboard_data.shots), 1)
         self.assertEqual(replacement.storyboard_data.shots, automatic.storyboard_data.shots)
-        self.assertEqual(replacement.video_source, "pexels")
+        self.assertEqual(replacement.video_source, "volcengine_seedance")
 
 
 if __name__ == "__main__":

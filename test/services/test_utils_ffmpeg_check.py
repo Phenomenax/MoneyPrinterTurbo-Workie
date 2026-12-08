@@ -106,10 +106,10 @@ class TestGetFfmpegBinaryEnvExpansion(unittest.TestCase):
         home = tempfile.mkdtemp(prefix="ffmpeg-home-")
         try:
             with patch.dict(
-                os.environ, {"HOME": home, "IMAGEIO_FFMPEG_EXE": "~/bin/ffmpeg"}
+                os.environ, {"HOME": home, "USERPROFILE": home, "IMAGEIO_FFMPEG_EXE": "~/bin/ffmpeg"}
             ):
                 expanded = utils.get_ffmpeg_binary()
-                self.assertEqual(expanded, os.path.join(home, "bin", "ffmpeg"))
+                self.assertEqual(os.path.normpath(expanded), os.path.join(home, "bin", "ffmpeg"))
                 self.assertEqual(os.environ["IMAGEIO_FFMPEG_EXE"], expanded)
         finally:
             shutil.rmtree(home, ignore_errors=True)

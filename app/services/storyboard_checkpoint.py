@@ -21,12 +21,31 @@ class CheckpointError(RuntimeError):
     stage = "checkpoint"
 
 
+_DIGEST_CACHE_LOCK = threading.Lock()
+_DIGEST_CACHE: dict[tuple[str, int, int], str] = {}
+_DIGEST_CACHE_MAX = 512
+
+
 def digest(path):
-    result = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            result.update(block)
-    return result.hexdigest()
+    target = Path(path).resolve()
+    try:
+        st = target.stat()
+        key = (str(target), st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = None
+    if key is not None:
+        with _DIGEST_CACHE_LOCK:
+            cached = _DIGEST_CACHE.get(key)
+            if cached is not None:
+                return cached
+    with target.open("rb") as stream:
+        hex_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if key is not None:
+        with _DIGEST_CACHE_LOCK:
+            if len(_DIGEST_CACHE) >= _DIGEST_CACHE_MAX:
+                _DIGEST_CACHE.clear()
+            _DIGEST_CACHE[key] = hex_digest
+    return hex_digest
 
 
 def fingerprint(value):

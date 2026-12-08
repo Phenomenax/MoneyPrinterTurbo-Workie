@@ -430,8 +430,10 @@ def parse_storyboard(path: str | Path, *, require_shot_timing: bool = False) -> 
     return _parse_storyboard_text(text, base_line, require_shot_timing=require_shot_timing)
 
 
-_VALID_MEDIA_ROLES = frozenset({"first_frame", "last_frame", "reference_image"})
-_MEDIA_REF_ID = re.compile(r"^`?@?(img[1-9]\d*)`?$", re.IGNORECASE)
+_IMAGE_MEDIA_ROLES = frozenset({"first_frame", "last_frame", "reference_image"})
+_VIDEO_MEDIA_ROLES = frozenset({"reference_video", "source_video"})
+_VALID_MEDIA_ROLES = _IMAGE_MEDIA_ROLES | _VIDEO_MEDIA_ROLES
+_MEDIA_REF_ID = re.compile(r"^`?@?((?:img|vid)[1-9]\d*)`?$", re.IGNORECASE)
 
 
 def _parse_shot_selector(raw: str, total_shots: int, *, allow_none: bool = False) -> tuple[int, ...]:

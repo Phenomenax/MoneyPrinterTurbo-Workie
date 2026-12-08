@@ -71,6 +71,8 @@ class ModelFamily:
     supports_reference_image: bool = True
     max_reference_images: int = 9
     keyframe_reference_exclusive: bool = False
+    supports_video_to_video: bool = False
+    max_reference_videos: int = 0
 
 
 WAN3_FAMILY = ModelFamily(
@@ -123,6 +125,8 @@ class VideoRunConfig:
     supports_reference_image: bool = True
     max_reference_images: int = 9
     keyframe_reference_exclusive: bool = False
+    supports_video_to_video: bool = False
+    max_reference_videos: int = 0
 
     @property
     def display_name(self) -> str:
@@ -135,6 +139,12 @@ class VideoRunConfig:
             "supports_reference_image": self.supports_reference_image,
             "max_reference_images": self.max_reference_images,
             "keyframe_reference_exclusive": self.keyframe_reference_exclusive,
+        }
+
+    def video_capabilities(self) -> dict[str, object]:
+        return {
+            "supports_video_to_video": self.supports_video_to_video,
+            "max_reference_videos": self.max_reference_videos,
         }
 
     def proxy_map(self) -> dict[str, str] | None:
@@ -441,6 +451,8 @@ def _resolve_source(environ: Mapping[str, str], source: str, storyboard_resoluti
         supports_reference_image=family.supports_reference_image,
         max_reference_images=family.max_reference_images,
         keyframe_reference_exclusive=family.keyframe_reference_exclusive,
+        supports_video_to_video=family.supports_video_to_video,
+        max_reference_videos=family.max_reference_videos,
     )
 
 

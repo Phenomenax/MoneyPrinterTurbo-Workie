@@ -2,12 +2,16 @@ import ast
 import copy
 import threading
 from abc import ABC, abstractmethod
-
-from redis.exceptions import ResponseError
 from itertools import islice
 
 from app.config import config
 from app.models import const
+
+
+def _redis_response_error():
+    from redis.exceptions import ResponseError
+
+    return ResponseError
 
 
 _PATCH_EXISTING_TASK_SCRIPT = """
@@ -186,7 +190,7 @@ class RedisState(BaseState):
                     # of letting one WRONGTYPE abort the whole task listing.
                     embedded_ids = pipeline.execute(raise_on_error=False)
                 for key, embedded_id in zip(candidates, embedded_ids):
-                    if isinstance(embedded_id, ResponseError):
+                    if isinstance(embedded_id, _redis_response_error()):
                         if str(embedded_id).startswith("WRONGTYPE"):
                             continue
                         raise embedded_id
@@ -229,7 +233,7 @@ class RedisState(BaseState):
     def get_task(self, task_id: str):
         try:
             task_data = self._redis.hgetall(task_id)
-        except ResponseError as exc:
+        except _redis_response_error() as exc:
             # Arbitrary task IDs can name the application's List queue or
             # another service's non-hash key. Those are not task records.
             if str(exc).startswith("WRONGTYPE"):
